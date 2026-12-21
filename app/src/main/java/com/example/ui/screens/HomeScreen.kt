@@ -66,7 +66,7 @@ import com.example.ui.theme.TallyCrimson
 import java.io.File
 
 /**
- * Ultra-minimalist home deck for Rex Recorder.
+ * Ultra-minimalist home deck for Red T-Rex Recorder.
  * Generous negative space, single iconic crimson shutter button, whisper-thin dividers,
  * and zero visual clutter while preserving every real capture and recovery shortcut.
  */
@@ -126,7 +126,7 @@ fun HomeScreen(
                             ),
                     )
                     Text(
-                        text = "Rex Recorder",
+                        text = "Red T-Rex Recorder",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = (-0.4).sp,
@@ -270,7 +270,7 @@ fun HomeScreen(
             }
         }
 
-        // Quiet Two-Column Mode Row (Camera / Audio)
+        // Quiet Mode Row (Camera optional / Audio)
         item {
             Row(
                 modifier = Modifier
@@ -278,14 +278,16 @@ fun HomeScreen(
                     .padding(horizontal = StudioSpacing.lg, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                MinimalModeButton(
-                    label = "Camera",
-                    icon = Icons.Outlined.CameraAlt,
-                    onClick = onOpenCameraRecord,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("home_camera_card"),
-                )
+                if (settings.cameraModeEnabled) {
+                    MinimalModeButton(
+                        label = "Camera",
+                        icon = Icons.Outlined.CameraAlt,
+                        onClick = onOpenCameraRecord,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("home_camera_card"),
+                    )
+                }
                 MinimalModeButton(
                     label = "Audio",
                     icon = Icons.Outlined.GraphicEq,

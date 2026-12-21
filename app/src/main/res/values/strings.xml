@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Rex Recorder</string>
+    <string name="app_name">Red T-Rex Recorder</string>
     <string name="notif_channel_recording_name">Active Recording</string>
     <string name="notif_channel_recording_desc">Persistent controls and health status while screen recording is active.</string>
     <string name="notif_channel_recovery_name">Recovery Alerts</string>

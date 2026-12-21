@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -65,7 +66,9 @@ import com.example.core.model.StorageStats
 import com.example.core.model.StudioFormatters
 import com.example.core.model.VideoCodecType
 import com.example.core.permissions.PermissionHelper
+import com.example.ui.components.AfterStartRedirectCard
 import com.example.ui.components.AudioVuMeter
+import com.example.ui.components.SettingSwitchRow
 import com.example.ui.components.StatusPill
 import com.example.ui.components.StudioActionButton
 import com.example.ui.components.StudioCard
@@ -92,6 +95,8 @@ fun ScreenSetupScreen(
     onUpdateVideo: (Int?, Int?, Int?, Int?, VideoCodecType?, OrientationLock?) -> Unit,
     onUpdateAudioSource: (AudioSourceType) -> Unit,
     onUpdateCountdown: (Int) -> Unit,
+    onUpdateAfterStart: (action: String, targetPackage: String, targetLabel: String) -> Unit,
+    onUpdateQualityEnhancement: (autoOptimize: Boolean?, noiseSuppression: Boolean?, voiceEnhance: Boolean?) -> Unit,
     onStartCapture: (Int, android.content.Intent, String, Int) -> Unit,
     onNavigateLive: () -> Unit,
     onBack: () -> Unit,
@@ -324,6 +329,42 @@ fun ScreenSetupScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+
+            AfterStartRedirectCard(
+                settings = settings,
+                onSelect = onUpdateAfterStart,
+            )
+
+            StudioCard {
+                Text("Auto-Optimize & Clear Audio", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Automatically smooths pacing, aligns A/V sync, merges parts, and protects voice clarity.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                SettingSwitchRow(
+                    title = "Auto-Optimize After Recording",
+                    subtitle = "Lossless sync check, seamless merge & smoothness pass",
+                    checked = settings.autoOptimizeAfterRecording,
+                    onCheckedChange = { onUpdateQualityEnhancement(it, null, null) },
+                    testTag = "setup_auto_optimize_switch",
+                )
+                SettingSwitchRow(
+                    title = "Noise Suppression",
+                    subtitle = "Hardware filter reduces background hiss & hum",
+                    checked = settings.audioNoiseSuppression,
+                    onCheckedChange = { onUpdateQualityEnhancement(null, it, null) },
+                    testTag = "setup_noise_suppression_switch",
+                )
+                SettingSwitchRow(
+                    title = "Voice Clarity & Soft Limiter",
+                    subtitle = "Prevents clipping, pops & sudden volume cuts",
+                    checked = settings.audioVoiceEnhance,
+                    onCheckedChange = { onUpdateQualityEnhancement(null, null, it) },
+                    testTag = "setup_voice_enhance_switch",
+                )
             }
 
             // Honest Encoder Validation Panel
@@ -569,6 +610,26 @@ fun LiveRecordingScreen(
                     onClick = onStop,
                     modifier = Modifier.fillMaxWidth().testTag("live_stop_btn"),
                 )
+            } else if (telemetry.state == RecordingState.FINALIZING) {
+                StudioCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Optimizing & Verifying Recording",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = FocusTeal,
+                        )
+                        LinearProgressIndicator(
+                            progress = { (telemetry.postProcessProgress.coerceIn(0, 100)) / 100f },
+                            modifier = Modifier.fillMaxWidth().height(6.dp),
+                            color = FocusTeal,
+                        )
+                        Text(
+                            telemetry.postProcessStatus.ifBlank { "Syncing audio & video..." },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             } else if (telemetry.state == RecordingState.IDLE) {
                 Text(
                     "No active capture session. Start a new recording from Screen Recording Setup.",
@@ -591,6 +652,7 @@ fun LiveRecordingScreen(
 @Composable
 fun RecordingCompleteScreen(
     mediaItem: MediaItemEntity?,
+    qualitySummary: String,
     errorMessage: String?,
     onPlay: (Long) -> Unit,
     onEdit: (Long) -> Unit,
@@ -601,7 +663,7 @@ fun RecordingCompleteScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         StudioTopBar(
             title = if (mediaItem != null) "Recording Verified" else "Session Summary",
-            subtitle = "Integrity check completed",
+            subtitle = qualitySummary.ifBlank { "Integrity check completed" },
             onBack = onDone,
         )
         Column(
@@ -618,7 +680,9 @@ fun RecordingCompleteScreen(
                         Column {
                             Text(mediaItem.title, style = MaterialTheme.typography.headlineMedium)
                             Text(
-                                if (mediaItem.isValidated) "Playable MP4 validated via MediaExtractor" else "Saved",
+                                qualitySummary.ifBlank {
+                                    if (mediaItem.isValidated) "Playable MP4 validated via MediaExtractor" else "Saved"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = FocusTeal,
                             )

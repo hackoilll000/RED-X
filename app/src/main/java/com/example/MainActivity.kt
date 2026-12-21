@@ -325,6 +325,8 @@ private fun CaptureStudioNavRoot(vm: StudioViewModel, openScreenSetupTrigger: In
                             },
                             onUpdateAudioSource = { src -> vm.updateAudio(source = src) },
                             onUpdateCountdown = { sec -> vm.updateGeneral(countdownSec = sec) },
+                            onUpdateAfterStart = vm::updateAfterStart,
+                            onUpdateQualityEnhancement = vm::updateQualityEnhancement,
                             onStartCapture = vm::launchScreenRecording,
                             onNavigateLive = {
                                 navController.navigate(Routes.LIVE) {
@@ -390,6 +392,7 @@ private fun CaptureStudioNavRoot(vm: StudioViewModel, openScreenSetupTrigger: In
                         val item = mediaItems.firstOrNull { it.id == mediaId }
                         RecordingCompleteScreen(
                             mediaItem = item,
+                            qualitySummary = telemetry.lastQualitySummary,
                             errorMessage = telemetry.lastErrorMessage,
                             onPlay = { id -> navController.navigate(Routes.player(id)) },
                             onEdit = { id -> navController.navigate(Routes.editor(id)) },
@@ -481,6 +484,9 @@ private fun CaptureStudioNavRoot(vm: StudioViewModel, openScreenSetupTrigger: In
                             onUpdateGeneral = vm::updateGeneral,
                             onUpdateHardwareEncoder = { hw -> vm.updateVideo(preferHardwareEncoder = hw) },
                             onUpdateKeyframe = { k -> vm.updateVideo(keyframeIntervalSec = k) },
+                            onUpdateCameraFeatures = vm::updateCameraFeatures,
+                            onUpdateAfterStart = vm::updateAfterStart,
+                            onUpdateQualityEnhancement = vm::updateQualityEnhancement,
                             onOpenPermissions = { navController.navigate(Routes.PERMISSIONS) },
                             onOpenAbout = { navController.navigate(Routes.ABOUT) },
                             onBack = { navController.popBackStack() },

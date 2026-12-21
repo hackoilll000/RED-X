@@ -10,12 +10,14 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Process
 import com.example.core.model.AudioConfig
 import com.example.core.model.AudioSourceType
 import java.io.File
-import java.nio.ByteBuffer
 import kotlin.math.log10
 import kotlin.math.sqrt
 
@@ -52,14 +54,25 @@ object AudioMeterMath {
         }
         return out
     }
+
+    fun shortsToLittleEndianBytes(pcm: ShortArray, count: Int, dst: ByteArray): Int =
+        AudioFadeHelper.shortsToLittleEndianBytes(pcm, count, dst)
+
+    fun softLimitPcm16(sample: Int): Short = AudioFadeHelper.softLimitPcm16(sample)
 }
 
 /**
- * Standalone AAC M4A Audio Recorder with live RMS dB metering, clipping alerts, and silence warnings.
+ * Standalone AAC M4A Audio Recorder with:
+ * - Explicit LITTLE_ENDIAN PCM encoding (fixes garbled/robotic AAC audio bug)
+ * - Hardware NoiseSuppressor & optional DC-offset cleanup + soft-knee limiter
+ * - Dual-stream non-dropping ring buffers for Mic + Internal capture
+ * - Live RMS dB metering, clipping alerts, and silence warnings
  */
 class StandaloneAudioRecorder(
     private val config: AudioConfig,
     private val outputFile: File,
+    private val enableNoiseSuppression: Boolean = true,
+    private val enableVoiceEnhance: Boolean = true,
     private val onMeterUpdate: (AudioLevelSnapshot) -> Unit,
     private val onDurationUpdate: (Long) -> Unit,
 ) {
@@ -80,7 +93,7 @@ class StandaloneAudioRecorder(
             val channelMask = if (config.channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
             val minBuf = AudioRecord.getMinBufferSize(config.sampleRateHz, channelMask, AudioFormat.ENCODING_PCM_16BIT)
             require(minBuf > 0) { "Sample rate ${config.sampleRateHz} Hz unsupported on this device" }
-            val bufferSize = maxOf(minBuf * 2, 8192)
+            val bufferSize = maxOf(minBuf * 4, 16_384)
 
             val micRecord: AudioRecord? = if (config.source == AudioSourceType.MIC || config.source == AudioSourceType.MIC_AND_INTERNAL) {
                 AudioRecord(
@@ -101,6 +114,7 @@ class StandaloneAudioRecorder(
                 val pbConfig = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                     .build()
                 val fmt = AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -119,10 +133,27 @@ class StandaloneAudioRecorder(
                 error("Selected audio source (${config.source.label}) is unavailable on this device.")
             }
 
+            var noiseSuppressor: NoiseSuppressor? = null
+            var echoCanceler: AcousticEchoCanceler? = null
+            if (enableNoiseSuppression && micRecord != null) {
+                runCatching {
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(micRecord.audioSessionId)?.apply { enabled = true }
+                    }
+                }
+                if (internalRecord != null) {
+                    runCatching {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            echoCanceler = AcousticEchoCanceler.create(micRecord.audioSessionId)?.apply { enabled = true }
+                        }
+                    }
+                }
+            }
+
             outputFile.parentFile?.mkdirs()
             val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, config.sampleRateHz, config.channels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps)
+                setInteger(MediaFormat.KEY_BIT_RATE, config.bitrateBps.coerceAtLeast(128_000))
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, bufferSize)
             }
             val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
@@ -135,47 +166,123 @@ class StandaloneAudioRecorder(
             paused = false
 
             worker = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+
                 var trackIndex = -1
                 var muxerStarted = false
                 var totalFramesWritten = 0L
+                var lastPtsUs = -1L
                 var silentSinceMs = 0L
                 val startNs = System.nanoTime()
                 var pausedAccumNs = 0L
                 var pauseStartNs = 0L
+                var needsFadeIn = true
 
-                val micShorts = ShortArray(2048)
-                val intShorts = ShortArray(2048)
-                val byteBuf = ByteBuffer.allocate(4096)
+                val micShorts = ShortArray(1024)
+                val intShorts = ShortArray(1024)
+                val mixShorts = ShortArray(1024)
+                val pcmBytes = ByteArray(2048)
                 val info = MediaCodec.BufferInfo()
+                val dcFilter = DcOffsetRemover(config.channels)
+                val micRing = if (micRecord != null && internalRecord != null) PcmRingBuffer(config.sampleRateHz * config.channels) else null
+                val intRing = if (micRecord != null && internalRecord != null) PcmRingBuffer(config.sampleRateHz * config.channels) else null
+                var micReaderThread: Thread? = null
+                var intReaderThread: Thread? = null
 
-                micRecord?.startRecording()
-                internalRecord?.startRecording()
+                runCatching { micRecord?.startRecording() }
+                runCatching { internalRecord?.startRecording() }
+
+                if (micRing != null && intRing != null) {
+                    micReaderThread = Thread({
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                        val tmp = ShortArray(1024)
+                        while (running) {
+                            val n = micRecord?.read(tmp, 0, tmp.size) ?: break
+                            if (n > 0) {
+                                if (!paused) micRing.write(tmp, 0, n)
+                            } else if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
+                                break
+                            }
+                        }
+                    }, "CaptureStudio-StandMicReader").apply { start() }
+
+                    intReaderThread = Thread({
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                        val tmp = ShortArray(1024)
+                        while (running) {
+                            val n = internalRecord?.read(tmp, 0, tmp.size) ?: break
+                            if (n > 0) {
+                                if (!paused) intRing.write(tmp, 0, n)
+                            } else if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
+                                break
+                            }
+                        }
+                    }, "CaptureStudio-StandIntReader").apply { start() }
+                }
 
                 try {
                     while (running) {
                         if (paused) {
-                            if (pauseStartNs == 0L) pauseStartNs = System.nanoTime()
-                            Thread.sleep(25L)
+                            if (pauseStartNs == 0L) {
+                                pauseStartNs = System.nanoTime()
+                                needsFadeIn = true
+                                dcFilter.reset()
+                                micRing?.clear()
+                                intRing?.clear()
+                            }
+                            // Drain mic/internal buffers when running single-reader so resuming has no stale audio burst.
+                            if (micRing == null) {
+                                micRecord?.read(micShorts, 0, micShorts.size, AudioRecord.READ_NON_BLOCKING)
+                                internalRecord?.read(intShorts, 0, intShorts.size, AudioRecord.READ_NON_BLOCKING)
+                            }
+                            Thread.sleep(20L)
                             continue
                         } else if (pauseStartNs != 0L) {
                             pausedAccumNs += System.nanoTime() - pauseStartNs
                             pauseStartNs = 0L
                         }
 
-                        val readMic = micRecord?.read(micShorts, 0, micShorts.size) ?: 0
-                        val readInt = internalRecord?.read(intShorts, 0, intShorts.size) ?: 0
-                        val count = when {
-                            readMic > 0 && readInt > 0 -> minOf(readMic, readInt)
-                            readMic > 0 -> readMic
-                            readInt > 0 -> readInt
-                            else -> 0
+                        var count = 0
+                        val activeShorts: ShortArray = if (micRing != null && intRing != null) {
+                            val availMic = micRing.available()
+                            val availInt = intRing.available()
+                            val chunk = minOf(1024, maxOf(availMic, availInt))
+                            if (chunk > 0) {
+                                val rMic = micRing.read(micShorts, chunk)
+                                val rInt = intRing.read(intShorts, chunk)
+                                if (rMic > 0) dcFilter.processInPlace(micShorts, rMic)
+                                count = AudioFadeHelper.mixPcm16Smooth(micShorts, rMic, intShorts, rInt, mixShorts)
+                            } else {
+                                Thread.sleep(4L)
+                            }
+                            mixShorts
+                        } else {
+                            val rMic = micRecord?.read(micShorts, 0, micShorts.size) ?: 0
+                            val rInt = internalRecord?.read(intShorts, 0, intShorts.size) ?: 0
+                            when {
+                                rMic > 0 -> {
+                                    count = rMic
+                                    dcFilter.processInPlace(micShorts, count)
+                                    micShorts
+                                }
+                                rInt > 0 -> {
+                                    count = rInt
+                                    intShorts
+                                }
+                                else -> {
+                                    Thread.sleep(4L)
+                                    micShorts
+                                }
+                            }
                         }
 
                         if (count > 0) {
-                            val activeShorts = when {
-                                readMic > 0 && readInt > 0 -> AudioMeterMath.mixPcm16(micShorts, intShorts, count)
-                                readMic > 0 -> micShorts
-                                else -> intShorts
+                            if (enableVoiceEnhance) {
+                                AudioFadeHelper.enhanceVoiceInPlace(activeShorts, count, gain = 1.1f)
+                            }
+                            if (needsFadeIn) {
+                                AudioFadeHelper.applyFadeIn(activeShorts, count)
+                                needsFadeIn = false
                             }
 
                             val (db, clipping) = AudioMeterMath.computeRmsDb(activeShorts, count)
@@ -192,26 +299,29 @@ class StandaloneAudioRecorder(
                                     isClipping = clipping,
                                     isSilent = silent,
                                     status = when {
-                                        clipping -> "Peak clipping warning"
+                                        clipping -> "Peak limiter active"
                                         silent -> "Silence detected"
+                                        enableNoiseSuppression -> "Clear voice active"
                                         else -> "Active"
                                     },
                                 ),
                             )
 
-                            byteBuf.clear()
-                            byteBuf.asShortBuffer().put(activeShorts, 0, count)
-                            val byteCount = count * 2
-
-                            val inIdx = encoder.dequeueInputBuffer(10_000L)
+                            val byteCount = AudioFadeHelper.shortsToLittleEndianBytes(activeShorts, count, pcmBytes)
+                            val inIdx = encoder.dequeueInputBuffer(15_000L)
                             if (inIdx >= 0) {
                                 val inBuf = encoder.getInputBuffer(inIdx)
                                 inBuf?.clear()
                                 val toPut = minOf(byteCount, inBuf?.remaining() ?: 0)
-                                inBuf?.put(byteBuf.array(), 0, toPut)
-                                val ptsUs = ((totalFramesWritten * 1_000_000L) / config.sampleRateHz.toLong())
-                                encoder.queueInputBuffer(inIdx, 0, toPut, ptsUs, 0)
-                                totalFramesWritten += (toPut / (2 * config.channels)).toLong()
+                                val frameAlignedBytes = toPut - (toPut % (2 * config.channels))
+                                if (frameAlignedBytes > 0) {
+                                    inBuf?.put(pcmBytes, 0, frameAlignedBytes)
+                                    val ptsUs = (totalFramesWritten * 1_000_000L) / config.sampleRateHz.toLong()
+                                    encoder.queueInputBuffer(inIdx, 0, frameAlignedBytes, ptsUs, 0)
+                                    totalFramesWritten += (frameAlignedBytes / (2 * config.channels)).toLong()
+                                } else {
+                                    encoder.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                                }
                             }
                         }
 
@@ -228,9 +338,18 @@ class StandaloneAudioRecorder(
                                 outIdx >= 0 -> {
                                     val outBuf = encoder.getOutputBuffer(outIdx)
                                     if (outBuf != null && info.size > 0 && muxerStarted && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                        val safePts = if (lastPtsUs >= 0L && info.presentationTimeUs <= lastPtsUs) {
+                                            lastPtsUs + 1L
+                                        } else {
+                                            info.presentationTimeUs.coerceAtLeast(0L)
+                                        }
+                                        val writeInfo = MediaCodec.BufferInfo().apply {
+                                            set(info.offset, info.size, safePts, info.flags)
+                                        }
                                         outBuf.position(info.offset)
                                         outBuf.limit(info.offset + info.size)
-                                        muxer.writeSampleData(trackIndex, outBuf, info)
+                                        muxer.writeSampleData(trackIndex, outBuf, writeInfo)
+                                        lastPtsUs = safePts
                                     }
                                     encoder.releaseOutputBuffer(outIdx, false)
                                 }
@@ -242,20 +361,30 @@ class StandaloneAudioRecorder(
                         onDurationUpdate(elapsedMs)
                     }
 
-                    // Signal EOS
-                    val eosIdx = encoder.dequeueInputBuffer(20_000L)
+                    // Signal EOS and drain remaining AAC frames cleanly so tail audio is never cut.
+                    val eosIdx = encoder.dequeueInputBuffer(25_000L)
                     if (eosIdx >= 0) {
-                        encoder.queueInputBuffer(eosIdx, 0, 0, (totalFramesWritten * 1_000_000L) / config.sampleRateHz, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        val eosPts = (totalFramesWritten * 1_000_000L) / config.sampleRateHz.toLong()
+                        encoder.queueInputBuffer(eosIdx, 0, 0, eosPts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                     }
                     var tries = 0
-                    while (tries < 25) {
+                    while (tries < 40) {
                         val outIdx = encoder.dequeueOutputBuffer(info, 10_000L)
                         if (outIdx >= 0) {
                             val outBuf = encoder.getOutputBuffer(outIdx)
                             if (outBuf != null && info.size > 0 && muxerStarted && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                val safePts = if (lastPtsUs >= 0L && info.presentationTimeUs <= lastPtsUs) {
+                                    lastPtsUs + 1L
+                                } else {
+                                    info.presentationTimeUs.coerceAtLeast(0L)
+                                }
+                                val writeInfo = MediaCodec.BufferInfo().apply {
+                                    set(info.offset, info.size, safePts, info.flags)
+                                }
                                 outBuf.position(info.offset)
                                 outBuf.limit(info.offset + info.size)
-                                muxer.writeSampleData(trackIndex, outBuf, info)
+                                muxer.writeSampleData(trackIndex, outBuf, writeInfo)
+                                lastPtsUs = safePts
                             }
                             encoder.releaseOutputBuffer(outIdx, false)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -264,6 +393,10 @@ class StandaloneAudioRecorder(
                         }
                     }
                 } finally {
+                    micReaderThread?.join(500L)
+                    intReaderThread?.join(500L)
+                    runCatching { noiseSuppressor?.release() }
+                    runCatching { echoCanceler?.release() }
                     runCatching { micRecord?.stop() }
                     runCatching { micRecord?.release() }
                     runCatching { internalRecord?.stop() }
@@ -283,7 +416,7 @@ class StandaloneAudioRecorder(
         paused = pause
     }
 
-    fun stopAndJoin(timeoutMs: Long = 2500L) {
+    fun stopAndJoin(timeoutMs: Long = 3500L) {
         running = false
         worker?.join(timeoutMs)
         worker = null

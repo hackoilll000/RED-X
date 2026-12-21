@@ -36,6 +36,14 @@
         android:name="android.hardware.microphone"
         android:required="false" />
 
+    <!-- Play-compliant visibility query to list launchable apps for auto-redirect on record start -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".CaptureStudioApp"
         android:allowBackup="false"
@@ -80,11 +88,12 @@
             android:enabled="true"
             android:exported="false" />
 
-        <!-- Optional draggable/resizable CameraX facecam overlay -->
+        <!-- Optional draggable/resizable CameraX facecam overlay (typed camera FGS for Android 11-15) -->
         <service
             android:name=".service.FacecamOverlayService"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="camera" />
 
         <!-- Quick Settings tile for one-tap start/stop -->
         <service

@@ -1,5 +1,8 @@
 package com.example.ui.components
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -18,10 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DragIndicator
+import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
@@ -84,6 +87,13 @@ fun FloatingOverlaySettingsCard(
     val overlayGranted = PermissionHelper.snapshot(context).overlayGranted
     val theme = FloatingThemeStyle.fromId(settings.floatingTheme)
     val layoutMode = FloatingLayoutMode.fromId(settings.floatingLayout)
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            com.example.service.FacecamOverlayService.toggle(context)
+        }
+    }
 
     StudioCard {
         // Live visual preview area
@@ -116,7 +126,7 @@ fun FloatingOverlaySettingsCard(
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (overlayRunning) TallyCrimson else FocusTeal,
-                    contentColor = if (overlayRunning) Color.White else Color(0xFF0A0E12),
+                    contentColor = if (overlayRunning) Color.White else MaterialTheme.colorScheme.background,
                 ),
                 modifier = Modifier
                     .weight(1f)
@@ -152,11 +162,19 @@ fun FloatingOverlaySettingsCard(
             ) {
                 Text("Draw Tools")
             }
-            OutlinedButton(
-                onClick = { com.example.service.FacecamOverlayService.toggle(context) },
-                modifier = Modifier.weight(1f).testTag("toggle_facecam_overlay_btn"),
-            ) {
-                Text("Facecam")
+            if (settings.facecamEnabled) {
+                OutlinedButton(
+                    onClick = {
+                        if (!PermissionHelper.isGranted(context, Manifest.permission.CAMERA)) {
+                            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                        } else {
+                            com.example.service.FacecamOverlayService.toggle(context)
+                        }
+                    },
+                    modifier = Modifier.weight(1f).testTag("toggle_facecam_overlay_btn"),
+                ) {
+                    Text("Facecam")
+                }
             }
             OutlinedButton(
                 onClick = { com.example.service.FloatingControlService.resetPosition(context) },
@@ -222,7 +240,7 @@ fun FloatingOverlaySettingsCard(
         )
         SettingSliderRow(
             title = "Toolbar Size",
-            valueLabel = String.format("%.2fx", settings.floatingSizeScale),
+            valueLabel = String.format(java.util.Locale.US, "%.2fx", settings.floatingSizeScale),
             value = settings.floatingSizeScale,
             valueRange = 0.80f..1.35f,
             onValueChange = {
@@ -287,7 +305,8 @@ fun FloatingOverlaySettingsCard(
             },
         )
         SettingSwitchRow(
-            title = "Open Studio Shortcut",
+            title = "Open Red T-Rex Recorder Shortcut",
+            subtitle = "Available inside the expanded More menu",
             checked = settings.floatingShowOpenApp,
             onCheckedChange = {
                 onUpdateFloating(null, null, null, null, null, null, null, it, null, null, null, null, null, null)
@@ -357,12 +376,12 @@ private fun FloatingToolbarPreview(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            if (settings.floatingShowPause) PreviewDot(Icons.Default.Pause, btnBg, fg, iconSize)
-            if (settings.floatingShowMicToggle) PreviewDot(Icons.Default.Mic, btnBg, fg, iconSize)
-            if (settings.floatingShowScreenshot) PreviewDot(Icons.Default.CameraAlt, btnBg, accent, iconSize)
-            if (settings.floatingShowOpenApp) PreviewDot(Icons.Default.OpenInNew, btnBg, fg, iconSize)
             PreviewDot(Icons.Default.Stop, TallyCrimson, Color.White, iconSize + 2.dp)
-            if (settings.floatingShowClose) PreviewDot(Icons.Default.Close, fg.copy(alpha = 0.14f), fg, iconSize - 2.dp)
+            if (settings.floatingShowPause) PreviewDot(Icons.Default.Pause, btnBg, fg, iconSize)
+            if (settings.floatingShowScreenshot) PreviewDot(Icons.Default.CameraAlt, btnBg, accent, iconSize)
+            PreviewDot(Icons.Default.Draw, btnBg, fg, iconSize)
+            if (settings.floatingShowMicToggle) PreviewDot(Icons.Default.Mic, btnBg, fg, iconSize)
+            PreviewDot(Icons.Default.MoreHoriz, btnBg, fg, iconSize)
             Icon(
                 imageVector = Icons.Default.ChevronLeft,
                 contentDescription = null,

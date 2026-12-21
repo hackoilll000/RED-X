@@ -1,4 +1,4 @@
-# Rex Recorder
+# Red T-Rex Recorder
 
 Minimalist offline-first Android screen recorder, CameraX video recorder, AAC audio recorder, live annotation engine, crash-recovery vault, Media3 player, and Media3 Transformer editor.
 

@@ -259,6 +259,45 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun updateCameraFeatures(
+        facecamEnabled: Boolean? = null,
+        cameraModeEnabled: Boolean? = null,
+    ) = viewModelScope.launch {
+        app.settingsRepository.updateCameraFeatureConfig(facecamEnabled, cameraModeEnabled)
+        if (facecamEnabled == false) {
+            com.example.service.FacecamOverlayService.stop(app)
+            showStatus("Facecam overlay disabled")
+        } else if (facecamEnabled == true) {
+            showStatus("Facecam overlay enabled")
+        }
+    }
+
+    fun updateAfterStart(
+        action: String,
+        targetPackage: String = "",
+        targetLabel: String = "",
+    ) = viewModelScope.launch {
+        app.settingsRepository.updateAfterStartConfig(action, targetPackage, targetLabel)
+        val label = when (action) {
+            "home" -> "Auto-redirect: Home screen"
+            "app" -> if (targetLabel.isNotBlank()) "Auto-redirect: $targetLabel" else "Auto-redirect: Selected app"
+            else -> "Stay in Red T-Rex Recorder on start"
+        }
+        showStatus(label)
+    }
+
+    fun updateQualityEnhancement(
+        autoOptimizeAfterRecording: Boolean? = null,
+        audioNoiseSuppression: Boolean? = null,
+        audioVoiceEnhance: Boolean? = null,
+    ) = viewModelScope.launch {
+        app.settingsRepository.updateQualityEnhancementConfig(
+            autoOptimizeAfterRecording = autoOptimizeAfterRecording,
+            audioNoiseSuppression = audioNoiseSuppression,
+            audioVoiceEnhance = audioVoiceEnhance,
+        )
+    }
+
     // Screen Recording service commands
     fun launchScreenRecording(resultCode: Int, data: Intent, customName: String, countdownSec: Int) {
         app.setPendingProjectionConsent(resultCode, data)
@@ -362,6 +401,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val rec = StandaloneAudioRecorder(
             config = audioCfg,
             outputFile = file,
+            enableNoiseSuppression = s.audioNoiseSuppression,
+            enableVoiceEnhance = s.audioVoiceEnhance,
             onMeterUpdate = { _audioLevel.value = it },
             onDurationUpdate = { _audioDurationMs.value = it },
         )

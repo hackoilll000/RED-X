@@ -1,7 +1,7 @@
 # AI Codebase Guide
 
 ## Project Identity
-- **Name:** Rex Recorder (formerly Capture Studio)
+- **Name:** Red T-Rex Recorder (formerly Rex Recorder / Capture Studio)
 - **Application ID:** `com.aistudio.capturestudio.aymndl`
 - **Namespace:** `com.example`
 - **Languages:** Kotlin `2.4.21` (100% Kotlin + Compose UI; legacy Android View/Canvas only for `WindowManager` overlays)

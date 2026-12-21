@@ -16,9 +16,9 @@ import org.robolectric.annotation.Config
 class ExampleRobolectricTest {
 
     @Test
-    fun `app name matches Rex Recorder`() {
+    fun `app name matches Red T-Rex Recorder`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("Rex Recorder", context.getString(R.string.app_name))
+        assertEquals("Red T-Rex Recorder", context.getString(R.string.app_name))
     }
 
     @Test
@@ -47,6 +47,7 @@ class ExampleRobolectricTest {
         assertTrue(perms.contains("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"))
         assertTrue(!perms.contains("android.permission.READ_MEDIA_IMAGES"))
         assertTrue(!perms.contains("android.permission.READ_MEDIA_VIDEO"))
+        assertTrue(!perms.contains("android.permission.QUERY_ALL_PACKAGES"))
 
         val services = pkgInfo.services?.map { it.name }.orEmpty()
         assertTrue(services.any { it.endsWith("ScreenRecordService") })
@@ -54,6 +55,30 @@ class ExampleRobolectricTest {
         assertTrue(services.any { it.endsWith("AnnotationOverlayService") })
         assertTrue(services.any { it.endsWith("FacecamOverlayService") })
         assertTrue(services.any { it.endsWith("CaptureStudioTileService") })
+
+        val facecamInfo = pkgInfo.services?.firstOrNull { it.name.endsWith("FacecamOverlayService") }
+        assertTrue(
+            "FacecamOverlayService must declare foregroundServiceType=camera",
+            (facecamInfo?.foregroundServiceType ?: 0) and
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA != 0,
+        )
+
+        assertEquals(
+            com.example.core.reliability.AfterStartAction.HOME,
+            com.example.core.reliability.AfterStartAction.fromId("home"),
+        )
+        assertEquals(
+            com.example.core.reliability.AfterStartAction.APP,
+            com.example.core.reliability.AfterStartAction.fromId("app"),
+        )
+        assertEquals(
+            com.example.core.reliability.AfterStartAction.NONE,
+            com.example.core.reliability.AfterStartAction.fromId("none"),
+        )
+        assertEquals(
+            com.example.core.reliability.AfterStartAction.HOME,
+            com.example.core.reliability.AfterStartAction.fromId("unknown"),
+        )
     }
 
     @Test

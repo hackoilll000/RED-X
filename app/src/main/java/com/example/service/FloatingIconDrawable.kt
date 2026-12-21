@@ -24,6 +24,7 @@ enum class FloatingIconType {
     SAVING,
     BRUSH,
     FACECAM,
+    MORE,
 }
 
 /**
@@ -176,6 +177,13 @@ class FloatingIconDrawable(
                     false,
                     strokePaint,
                 )
+            }
+            FloatingIconType.MORE -> {
+                val r = (s * 0.08f).coerceAtLeast(2f)
+                val dx = s * 0.22f
+                canvas.drawCircle(cx - dx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx + dx, cy, r, fillPaint)
             }
         }
     }

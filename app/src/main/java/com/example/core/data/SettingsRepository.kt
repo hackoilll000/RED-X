@@ -61,6 +61,14 @@ data class StudioSettings(
     val diagnosticLoggingEnabled: Boolean = true,
     val notifyOnCompletion: Boolean = true,
     val languageCode: String = "en",
+    val facecamEnabled: Boolean = true,
+    val cameraModeEnabled: Boolean = true,
+    val afterStartAction: String = "home", // none, home, app
+    val afterStartTargetPackage: String = "",
+    val afterStartTargetLabel: String = "",
+    val autoOptimizeAfterRecording: Boolean = true,
+    val audioNoiseSuppression: Boolean = true,
+    val audioVoiceEnhance: Boolean = true,
 ) {
     fun toVideoConfig(): VideoConfig = VideoConfig(
         width = width,
@@ -123,6 +131,14 @@ class SettingsRepository(private val context: Context) {
         val DIAGNOSTIC_LOGGING = booleanPreferencesKey("diagnostic_logging")
         val NOTIFY_COMPLETION = booleanPreferencesKey("notify_completion")
         val LANGUAGE_CODE = stringPreferencesKey("language_code")
+        val FACECAM_ENABLED = booleanPreferencesKey("facecam_enabled")
+        val CAMERA_MODE_ENABLED = booleanPreferencesKey("camera_mode_enabled")
+        val AFTER_START_ACTION = stringPreferencesKey("after_start_action")
+        val AFTER_START_TARGET_PKG = stringPreferencesKey("after_start_target_pkg")
+        val AFTER_START_TARGET_LABEL = stringPreferencesKey("after_start_target_label")
+        val AUTO_OPTIMIZE_AFTER_RECORDING = booleanPreferencesKey("auto_optimize_after_recording")
+        val AUDIO_NOISE_SUPPRESSION = booleanPreferencesKey("audio_noise_suppression")
+        val AUDIO_VOICE_ENHANCE = booleanPreferencesKey("audio_voice_enhance")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { p ->
@@ -171,6 +187,14 @@ class SettingsRepository(private val context: Context) {
             diagnosticLoggingEnabled = p[Keys.DIAGNOSTIC_LOGGING] ?: true,
             notifyOnCompletion = p[Keys.NOTIFY_COMPLETION] ?: true,
             languageCode = p[Keys.LANGUAGE_CODE] ?: "en",
+            facecamEnabled = p[Keys.FACECAM_ENABLED] ?: true,
+            cameraModeEnabled = p[Keys.CAMERA_MODE_ENABLED] ?: true,
+            afterStartAction = p[Keys.AFTER_START_ACTION] ?: "home",
+            afterStartTargetPackage = p[Keys.AFTER_START_TARGET_PKG] ?: "",
+            afterStartTargetLabel = p[Keys.AFTER_START_TARGET_LABEL] ?: "",
+            autoOptimizeAfterRecording = p[Keys.AUTO_OPTIMIZE_AFTER_RECORDING] ?: true,
+            audioNoiseSuppression = p[Keys.AUDIO_NOISE_SUPPRESSION] ?: true,
+            audioVoiceEnhance = p[Keys.AUDIO_VOICE_ENHANCE] ?: true,
         )
     }
 
@@ -287,6 +311,40 @@ class SettingsRepository(private val context: Context) {
             themeMode?.let { v -> it[Keys.THEME_MODE] = v }
             diagnosticLogging?.let { v -> it[Keys.DIAGNOSTIC_LOGGING] = v }
             notifyCompletion?.let { v -> it[Keys.NOTIFY_COMPLETION] = v }
+        }
+    }
+
+    suspend fun updateCameraFeatureConfig(
+        facecamEnabled: Boolean? = null,
+        cameraModeEnabled: Boolean? = null,
+    ) {
+        context.studioDataStore.edit {
+            facecamEnabled?.let { v -> it[Keys.FACECAM_ENABLED] = v }
+            cameraModeEnabled?.let { v -> it[Keys.CAMERA_MODE_ENABLED] = v }
+        }
+    }
+
+    suspend fun updateAfterStartConfig(
+        action: String,
+        targetPackage: String = "",
+        targetLabel: String = "",
+    ) {
+        context.studioDataStore.edit {
+            it[Keys.AFTER_START_ACTION] = action
+            it[Keys.AFTER_START_TARGET_PKG] = targetPackage
+            it[Keys.AFTER_START_TARGET_LABEL] = targetLabel
+        }
+    }
+
+    suspend fun updateQualityEnhancementConfig(
+        autoOptimizeAfterRecording: Boolean? = null,
+        audioNoiseSuppression: Boolean? = null,
+        audioVoiceEnhance: Boolean? = null,
+    ) {
+        context.studioDataStore.edit {
+            autoOptimizeAfterRecording?.let { v -> it[Keys.AUTO_OPTIMIZE_AFTER_RECORDING] = v }
+            audioNoiseSuppression?.let { v -> it[Keys.AUDIO_NOISE_SUPPRESSION] = v }
+            audioVoiceEnhance?.let { v -> it[Keys.AUDIO_VOICE_ENHANCE] = v }
         }
     }
 }

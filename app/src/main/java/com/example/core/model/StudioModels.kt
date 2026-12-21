@@ -172,6 +172,9 @@ data class LiveTelemetry(
     val singleAppCapture: Boolean = false,
     val countdownRemainingSec: Int = 0,
     val micMuted: Boolean = false,
+    val postProcessProgress: Int = 0,
+    val postProcessStatus: String = "",
+    val lastQualitySummary: String = "",
 )
 
 data class StorageStats(
@@ -223,18 +226,18 @@ object StudioFormatters {
         val minutes = (totalSec % 3600L) / 60L
         val seconds = totalSec % 60L
         return if (hours > 0) {
-            String.format("%02d:%02d:%02d", hours, minutes, seconds)
+            String.format(java.util.Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
         } else {
-            String.format("%02d:%02d", minutes, seconds)
+            String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
         }
     }
 
     fun formatBytes(bytes: Long): String {
         val abs = bytes.coerceAtLeast(0L).toDouble()
         return when {
-            abs >= 1_073_741_824.0 -> String.format("%.2f GB", abs / 1_073_741_824.0)
-            abs >= 1_048_576.0 -> String.format("%.1f MB", abs / 1_048_576.0)
-            abs >= 1_024.0 -> String.format("%.0f KB", abs / 1_024.0)
+            abs >= 1_073_741_824.0 -> String.format(java.util.Locale.US, "%.2f GB", abs / 1_073_741_824.0)
+            abs >= 1_048_576.0 -> String.format(java.util.Locale.US, "%.1f MB", abs / 1_048_576.0)
+            abs >= 1_024.0 -> String.format(java.util.Locale.US, "%.0f KB", abs / 1_024.0)
             else -> "$bytes B"
         }
     }

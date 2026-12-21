@@ -62,7 +62,7 @@ object DevicePerformanceOptimizer {
     ): RecommendedDevicePreset {
         val veryLowStorage = freeStorageMb in 1..1536
         val lowRam = isLowRamFlag || (totalRamMb in 1..3072)
-        val midRam = totalRamMb in 3073..5120
+        val midRam = totalRamMb in 3073..6400
 
         return when {
             veryLowStorage || (isLowRamFlag && totalRamMb in 1..2048) -> RecommendedDevicePreset(
@@ -114,7 +114,7 @@ object DevicePerformanceOptimizer {
                 audioBitrateKbps = 160,
                 segmentDurationSec = 300,
                 minFreeSpaceMb = 384,
-                reason = "Reliable 1080p30 H.264 hardware profile tuned for sustained zero-drop stability.",
+                reason = "Tuned for steady 1080p30 H.264 encoding (ideal for 6 GB mid-range SoCs like Snapdragon 720G); 1080p60 remains selectable manually.",
             )
             else -> RecommendedDevicePreset(
                 tierName = "Pro 1080p60 Mode",
@@ -131,7 +131,7 @@ object DevicePerformanceOptimizer {
                 audioBitrateKbps = 192,
                 segmentDurationSec = 300,
                 minFreeSpaceMb = 512,
-                reason = "Device supports full hardware 1080p60 studio capture with generous headroom.",
+                reason = "High-RAM device with reported 1080p60 hardware encoder headroom.",
             )
         }
     }

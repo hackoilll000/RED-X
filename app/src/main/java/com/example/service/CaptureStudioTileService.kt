@@ -40,11 +40,16 @@ class CaptureStudioTileService : TileService() {
                 )
                 startActivityAndCollapse(pi)
             } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
+                startActivityAndCollapseLegacy(intent)
             }
         }
         refreshTile()
+    }
+
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startActivityAndCollapseLegacy(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 
     private fun refreshTile() {
@@ -65,7 +70,7 @@ class CaptureStudioTileService : TileService() {
             }
             else -> {
                 tile.state = Tile.STATE_INACTIVE
-                tile.label = "Rex Recorder"
+                tile.label = "Red T-Rex Recorder"
             }
         }
         tile.updateTile()

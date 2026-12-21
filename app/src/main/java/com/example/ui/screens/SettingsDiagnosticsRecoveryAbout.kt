@@ -51,6 +51,7 @@ import com.example.core.model.StudioFormatters
 import com.example.core.permissions.PermissionHelper
 import com.example.core.reliability.BatteryAndOemHelper
 import com.example.core.reliability.OemBatteryGuidance
+import com.example.ui.components.AfterStartRedirectCard
 import com.example.ui.components.FloatingOverlaySettingsCard
 import com.example.ui.components.SettingSliderRow
 import com.example.ui.components.SettingSwitchRow
@@ -100,6 +101,9 @@ fun SettingsScreen(
     ) -> Unit,
     onUpdateHardwareEncoder: (Boolean) -> Unit,
     onUpdateKeyframe: (Int) -> Unit,
+    onUpdateCameraFeatures: (facecamEnabled: Boolean?, cameraModeEnabled: Boolean?) -> Unit,
+    onUpdateAfterStart: (action: String, targetPackage: String, targetLabel: String) -> Unit,
+    onUpdateQualityEnhancement: (autoOptimize: Boolean?, noiseSuppression: Boolean?, voiceEnhance: Boolean?) -> Unit,
     onOpenPermissions: () -> Unit,
     onOpenAbout: () -> Unit,
     onBack: () -> Unit,
@@ -197,7 +201,52 @@ fun SettingsScreen(
                         )
                     },
                 )
+                SettingSwitchRow(
+                    title = "Auto-Optimize After Recording",
+                    subtitle = "Automatically verifies sync, merges multi-part clips & smooths pacing",
+                    checked = settings.autoOptimizeAfterRecording,
+                    onCheckedChange = { onUpdateQualityEnhancement(it, null, null) },
+                    testTag = "setting_auto_optimize_switch",
+                )
+                SettingSwitchRow(
+                    title = "Audio Noise Suppression",
+                    subtitle = "Reduces background static and fan noise during mic capture",
+                    checked = settings.audioNoiseSuppression,
+                    onCheckedChange = { onUpdateQualityEnhancement(null, it, null) },
+                    testTag = "setting_noise_suppression_switch",
+                )
+                SettingSwitchRow(
+                    title = "Voice Clarity & Soft Limiter",
+                    subtitle = "Removes mic DC hum and prevents harsh clipping/cuts",
+                    checked = settings.audioVoiceEnhance,
+                    onCheckedChange = { onUpdateQualityEnhancement(null, null, it) },
+                    testTag = "setting_voice_enhance_switch",
+                )
             }
+
+            StudioSectionHeader("Camera & Facecam")
+            StudioCard {
+                SettingSwitchRow(
+                    title = "Facecam / Webcam Overlay",
+                    subtitle = "Enable or hide the floating camera preview during screen recording",
+                    checked = settings.facecamEnabled,
+                    onCheckedChange = { onUpdateCameraFeatures(it, null) },
+                    testTag = "setting_facecam_enabled_switch",
+                )
+                SettingSwitchRow(
+                    title = "Camera Recorder Mode",
+                    subtitle = "Show or hide the standalone Camera button on the Home screen",
+                    checked = settings.cameraModeEnabled,
+                    onCheckedChange = { onUpdateCameraFeatures(null, it) },
+                    testTag = "setting_camera_mode_switch",
+                )
+            }
+
+            StudioSectionHeader("Auto-Redirect")
+            AfterStartRedirectCard(
+                settings = settings,
+                onSelect = onUpdateAfterStart,
+            )
 
             StudioSectionHeader("Floating Recording Controls")
             FloatingOverlaySettingsCard(
@@ -487,7 +536,7 @@ fun AboutScreen(onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         StudioTopBar(
             title = "About & Privacy",
-            subtitle = "Rex Recorder v1.0",
+            subtitle = "Red T-Rex Recorder v1.0",
             onBack = onBack,
         )
         Column(
@@ -498,7 +547,7 @@ fun AboutScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             StudioCard {
-                Text("Rex Recorder", style = MaterialTheme.typography.displayMedium)
+                Text("Red T-Rex Recorder", style = MaterialTheme.typography.displayMedium)
                 Text("Engineered by Ayush Mondal", style = MaterialTheme.typography.titleMedium, color = FocusTeal)
                 Spacer(Modifier.height(8.dp))
                 Text(

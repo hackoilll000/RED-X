@@ -26,6 +26,7 @@ import com.example.core.data.MediaItemEntity
 import com.example.core.data.RecordingSegmentEntity
 import com.example.core.data.RecordingSessionEntity
 import com.example.core.media.MediaValidator
+import com.example.core.media.RecordingPostProcessor
 import com.example.core.media.ScreenCapturePipeline
 import com.example.core.model.CaptureMode
 import com.example.core.model.LiveTelemetry
@@ -59,6 +60,8 @@ class ScreenRecordService : Service() {
     private val finalizedSegmentFiles = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, File>>()
     private val manifestSegments = mutableListOf<ManifestSegment>()
     private var lastNotificationUpdateMs = 0L
+    @Volatile
+    private var lastKnownAvailableBytes = 0L
 
     private val app get() = application as CaptureStudioApp
 
@@ -130,6 +133,9 @@ class ScreenRecordService : Service() {
                 lastErrorMessage = null,
                 lastErrorCode = null,
                 countdownRemainingSec = countdownSec,
+                postProcessProgress = 0,
+                postProcessStatus = "",
+                lastQualitySummary = "",
             )
         }
 
@@ -221,6 +227,8 @@ class ScreenRecordService : Service() {
                 audioConfig = audioConfig,
                 densityDpi = metrics.densityDpi,
                 segmentDurationSec = settings.segmentDurationSec,
+                enableNoiseSuppression = settings.audioNoiseSuppression,
+                enableVoiceEnhance = settings.audioVoiceEnhance,
                 createSegmentFile = { idx -> app.storageManager.createSegmentFile(sessionId, idx) },
                 onSegmentStarted = { idx, file ->
                     scope.launch {
@@ -288,7 +296,7 @@ class ScreenRecordService : Service() {
                     }
                 },
                 onStatsUpdate = { stats ->
-                    val avail = app.storageManager.getAvailableBytes()
+                    val avail = lastKnownAvailableBytes
                     val remSec = app.storageManager.estimateRemainingSeconds(avail, settings.minFreeSpaceMb, videoConfig.bitrateBps, audioConfig.bitrateBps)
                     app.updateTelemetry {
                         it.copy(
@@ -341,6 +349,7 @@ class ScreenRecordService : Service() {
             }
 
             pipeline = capPipeline
+            lastKnownAvailableBytes = app.storageManager.getAvailableBytes()
             acquireWakeLock()
             app.stateMachine.transition(RecordingState.RECORDING)
             app.updateTelemetry {
@@ -353,6 +362,7 @@ class ScreenRecordService : Service() {
                     configuredHeight = videoConfig.height,
                     configuredFps = videoConfig.fps,
                     configuredBitrateMbps = settings.videoBitrateMbps,
+                    availableStorageBytes = lastKnownAvailableBytes,
                 )
             }
             updateNotification("Recording • $activeTitle", RecordingState.RECORDING)
@@ -360,6 +370,15 @@ class ScreenRecordService : Service() {
             // Optionally launch floating controls if overlay permission granted
             if (settings.floatingControlsEnabled && android.provider.Settings.canDrawOverlays(applicationContext)) {
                 startService(Intent(applicationContext, FloatingControlService::class.java))
+            }
+
+            // Redirect user to Home screen or selected target app once recording is live
+            if (settings.afterStartAction != com.example.core.reliability.AfterStartAction.NONE.id) {
+                com.example.core.reliability.AppRedirectHelper.performRedirect(
+                    applicationContext,
+                    settings.afterStartAction,
+                    settings.afterStartTargetPackage,
+                )
             }
 
             startHealthMonitor(settings.minFreeSpaceMb)
@@ -373,6 +392,7 @@ class ScreenRecordService : Service() {
                 val thermal = app.reliabilityManager.readThermalLevel()
                 val memWarn = app.reliabilityManager.isMemoryPressureHigh()
                 val freeBytes = app.storageManager.getAvailableBytes()
+                lastKnownAvailableBytes = freeBytes
                 app.updateTelemetry {
                     it.copy(
                         thermalLevel = thermal,
@@ -485,11 +505,19 @@ class ScreenRecordService : Service() {
         healthMonitorJob?.cancel()
         releaseWakeLock()
         app.stateMachine.transition(RecordingState.FINALIZING)
-        app.updateTelemetry { it.copy(state = RecordingState.FINALIZING, micMuted = false) }
-        updateNotification("Finalizing & verifying MP4...", RecordingState.FINALIZING)
+        app.updateTelemetry {
+            it.copy(
+                state = RecordingState.FINALIZING,
+                micMuted = false,
+                postProcessProgress = 5,
+                postProcessStatus = "Finalizing video & audio tracks...",
+            )
+        }
+        updateNotification("Finalizing & optimizing MP4...", RecordingState.FINALIZING)
         stopService(Intent(applicationContext, FloatingControlService::class.java))
 
         scope.launch {
+            val capturedDropped = p.getDroppedFrames()
             p.stopAndFinalize()
             runCatching { mediaProjection?.stop() }
             mediaProjection = null
@@ -499,6 +527,7 @@ class ScreenRecordService : Service() {
             val settings = app.settingsRepository.settingsFlow.first()
 
             val uniqueSegs = finalizedSegmentFiles.distinctBy { it.second.absolutePath }.sortedBy { it.first }
+            val validFiles = mutableListOf<Pair<Int, File>>()
             for ((idx, file) in uniqueSegs) {
                 val meta = MediaValidator.validate(file)
                 if (!meta.isValid) {
@@ -512,10 +541,59 @@ class ScreenRecordService : Service() {
                     )
                     continue
                 }
+                validFiles.add(idx to file)
+            }
+
+            var qualitySummary = "Verified • Playable MP4"
+            var qualityNote: String? = null
+            var filesToPersist: List<Pair<Int, File>> = validFiles
+            var mergedCount = 1
+
+            if (validFiles.isNotEmpty()) {
+                val postResult = RecordingPostProcessor.processAndOptimizeSession(
+                    context = applicationContext,
+                    segmentFiles = validFiles.map { it.second },
+                    tempDir = app.storageManager.tempDir,
+                    expectedAudio = settings.audioSource != com.example.core.model.AudioSourceType.MUTED,
+                    targetFps = settings.fps,
+                    targetCodec = settings.codec,
+                    droppedFramesDuringCapture = capturedDropped,
+                    autoOptimizeEnabled = settings.autoOptimizeAfterRecording,
+                    availableBytes = app.storageManager.getAvailableBytes(),
+                    onProgress = { pct, stage ->
+                        app.updateTelemetry {
+                            it.copy(postProcessProgress = pct, postProcessStatus = stage)
+                        }
+                        if (pct == 10 || pct == 35 || pct == 60 || pct == 85 || pct == 100) {
+                            updateNotification(stage, RecordingState.FINALIZING)
+                        }
+                    },
+                )
+                qualitySummary = postResult.summaryLabel
+                qualityNote = postResult.detailNote
+                if (postResult.mergedSegmentCount > 1 && postResult.optimized) {
+                    filesToPersist = listOf(1 to postResult.outputFile)
+                    mergedCount = postResult.mergedSegmentCount
+                } else if (validFiles.size == 1 && postResult.outputFile.exists()) {
+                    filesToPersist = listOf(validFiles.first().first to postResult.outputFile)
+                }
+
+                app.diagnosticsLogger.log(
+                    errorCode = "OPT-OK-001",
+                    severity = "INFO",
+                    subsystem = "ENCODER",
+                    userMessage = qualitySummary,
+                    technicalDetails = postResult.detailNote ?: "action=${postResult.actionTaken.name}",
+                )
+            }
+
+            for ((idx, file) in filesToPersist) {
+                val meta = MediaValidator.validate(file)
+                if (!meta.isValid) continue
 
                 val thumbFile = File(app.storageManager.screenshotsDir, "thumb_${sessionId}_$idx.jpg")
                 val generatedThumb = MediaValidator.generateThumbnail(file, thumbFile)
-                val title = if (uniqueSegs.size > 1) "$activeTitle (Part $idx)" else activeTitle
+                val title = if (filesToPersist.size > 1) "$activeTitle (Part $idx)" else activeTitle
 
                 val mediaId = app.database.mediaDao().insert(
                     MediaItemEntity(
@@ -536,7 +614,7 @@ class ScreenRecordService : Service() {
                         folderName = "Screen",
                         isPrivate = settings.storageMode.name == "PRIVATE",
                         isValidated = true,
-                        segmentCount = 1,
+                        segmentCount = mergedCount,
                     ),
                 )
                 savedIds.add(mediaId)
@@ -557,7 +635,10 @@ class ScreenRecordService : Service() {
                     it.copy(
                         state = RecordingState.COMPLETED,
                         lastCompletedMediaId = savedIds.first(),
-                        lastErrorMessage = if (reason.contains("Stopped by user")) null else reason,
+                        postProcessProgress = 100,
+                        postProcessStatus = qualitySummary,
+                        lastQualitySummary = qualitySummary,
+                        lastErrorMessage = qualityNote ?: if (reason.contains("Stopped by user")) null else reason,
                     )
                 }
                 if (settings.notifyOnCompletion) {
@@ -571,8 +652,8 @@ class ScreenRecordService : Service() {
                         )
                         val doneNotif = NotificationCompat.Builder(this@ScreenRecordService, CHANNEL_RECOVERY)
                             .setSmallIcon(R.mipmap.ic_launcher)
-                            .setContentTitle("Recording Verified & Saved")
-                            .setContentText("$activeTitle (${savedIds.size} segment${if (savedIds.size > 1) "s" else ""})")
+                            .setContentTitle("Recording Optimized & Saved")
+                            .setContentText("$activeTitle • $qualitySummary")
                             .setContentIntent(openIntent)
                             .setAutoCancel(true)
                             .build()
@@ -585,6 +666,8 @@ class ScreenRecordService : Service() {
                 app.updateTelemetry {
                     it.copy(
                         state = RecordingState.ERROR,
+                        postProcessProgress = 0,
+                        postProcessStatus = "",
                         lastErrorCode = "REC-EMPTY-001",
                         lastErrorMessage = "No valid playable segment was produced ($reason).",
                     )
@@ -718,7 +801,7 @@ class ScreenRecordService : Service() {
 
         val builder = NotificationCompat.Builder(this, CHANNEL_RECORDING)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Rex Recorder")
+            .setContentTitle("Red T-Rex Recorder")
             .setContentText(content)
             .setContentIntent(openIntent)
             .setOngoing(state == RecordingState.RECORDING || state == RecordingState.PAUSED)

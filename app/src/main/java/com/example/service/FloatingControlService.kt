@@ -21,8 +21,10 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -46,52 +48,92 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Fully customizable, reliable floating overlay toolbar over other apps (SYSTEM_ALERT_WINDOW).
+ * Minimal, zero-lag, adaptive floating recording bubble & smart expandable panel.
  *
- * Key reliability fixes:
- * - Red STOP button invokes ScreenRecordService.dispatchAction() directly in-process so Android 8-15
- *   background startService() restrictions can never silently drop or block stop requests.
- * - Dedicated drag handle + proper touchSlop separation so tapping Stop/Pause/Mic/Shot never
- *   accidentally collapses the toolbar.
- * - Live DataStore settings observation updates layout, theme, opacity, scale, edge-snap, auto-dim,
- *   and visible buttons immediately without restarting the service.
+ * Optimizations:
+ * - Only rebuilds the WindowManager view when an overlay visual setting actually changes.
+ * - Caches icon & circle drawables so telemetry ticks allocate zero Drawables/Paints.
+ * - Observes AnnotationOverlayService.isRunning and FacecamOverlayService.isRunning directly
+ *   so Draw & Facecam button states never drift out of sync.
+ * - Respects Settings -> Facecam toggle (`facecamEnabled`).
+ * - Collapses automatically when opening live Draw tools so the canvas is unobstructed.
  */
 class FloatingControlService : Service() {
 
+    private data class OverlayConfigKey(
+        val theme: String,
+        val layout: String,
+        val scale: Float,
+        val opacity: Float,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val posPrefs by lazy { getSharedPreferences(PREFS_POS, Context.MODE_PRIVATE) }
 
     private var windowManager: WindowManager? = null
     private var rootView: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var snapAnimator: ValueAnimator? = null
 
-    private var currentSettings: StudioSettings = StudioSettings()
-    private var latestTelemetry: LiveTelemetry = LiveTelemetry()
-    private var expanded = true
+    private var currentSettings = StudioSettings()
+    private var lastConfigKey: OverlayConfigKey? = null
+    private var latestTelemetry = LiveTelemetry()
+    private var expanded = false
+    private var moreExpanded = false
     private var touchSlop = 12
+    private var lastTapMs = 0L
     private var currentX = -1
     private var currentY = -1
 
-    // Bound dynamic views updated by live telemetry without rebuilding WindowManager view
-    private var dotView: View? = null
-    private var timerView: TextView? = null
-    private var fpsView: TextView? = null
+    // Bound views updated without rebuilding WindowManager window
+    private var bubbleDot: View? = null
+    private var bubbleDotBg: GradientDrawable? = null
+    private var bubbleMiniTimer: TextView? = null
+    private var primaryRow: LinearLayout? = null
+    private var moreRow: LinearLayout? = null
+    private var statusStrip: TextView? = null
     private var pauseBtn: ImageView? = null
     private var micBtn: ImageView? = null
     private var shotBtn: ImageView? = null
     private var drawBtn: ImageView? = null
     private var facecamBtn: ImageView? = null
     private var stopBtn: ImageView? = null
+    private var moreBtn: ImageView? = null
     private var openAppBtn: ImageView? = null
     private var closeBtn: ImageView? = null
-    private var collapseBtn: ImageView? = null
-    private var controlsContainer: LinearLayout? = null
-    private val posPrefs by lazy { getSharedPreferences(PREFS_POS, Context.MODE_PRIVATE) }
+
+    // Cached drawables to eliminate GC churn on telemetry ticks
+    private var stopBg: GradientDrawable? = null
+    private var savingBg: GradientDrawable? = null
+    private var activeAccentBg: GradientDrawable? = null
+    private var idleBtnBg: GradientDrawable? = null
+    private var pauseDrawable: FloatingIconDrawable? = null
+    private var playDrawable: FloatingIconDrawable? = null
+    private var micDrawable: FloatingIconDrawable? = null
+    private var micOffDrawable: FloatingIconDrawable? = null
+    private var stopDrawable: FloatingIconDrawable? = null
+    private var recordDrawable: FloatingIconDrawable? = null
+    private var savingDrawable: FloatingIconDrawable? = null
+    private var brushIdleDrawable: FloatingIconDrawable? = null
+    private var brushActiveDrawable: FloatingIconDrawable? = null
+    private var facecamIdleDrawable: FloatingIconDrawable? = null
+    private var facecamActiveDrawable: FloatingIconDrawable? = null
+
+    // Last rendered values to skip redundant invalidations
+    private var lastDrawnState: RecordingState? = null
+    private var lastDrawnMicMuted: Boolean? = null
+    private var lastDrawnTimer: String? = null
+    private var lastDrawnStrip: String? = null
+    private var lastDrawActive: Boolean? = null
+    private var lastFacecamActive: Boolean? = null
 
     private val autoDimRunnable = Runnable {
-        if (currentSettings.floatingAutoDim && isRecordingActive(latestTelemetry.state)) {
-            rootView?.animate()?.alpha(0.42f)?.setDuration(280L)?.start()
+        if (currentSettings.floatingAutoDim &&
+            !expanded &&
+            RecordingController.isActiveState(latestTelemetry.state)
+        ) {
+            rootView?.animate()?.alpha(0.45f)?.setDuration(260L)?.start()
         }
     }
 
@@ -115,8 +157,16 @@ class FloatingControlService : Service() {
         scope.launch {
             app.settingsRepository.settingsFlow.collect { s ->
                 currentSettings = s
-                rebuildOverlay(s)
+                val key = OverlayConfigKey(s.floatingTheme, s.floatingLayout, s.floatingSizeScale, s.floatingOpacity)
+                if (rootView == null || key != lastConfigKey) {
+                    lastConfigKey = key
+                    resetLastDrawnCache()
+                    rebuildOverlay(s)
+                }
+                rootView?.alpha = s.floatingOpacity.coerceIn(0.45f, 1.0f)
+                updateVisibilityForState()
                 updateTelemetryUi(latestTelemetry)
+                syncOverlayToolButtons()
                 scheduleAutoDim()
             }
         }
@@ -127,6 +177,21 @@ class FloatingControlService : Service() {
                 scheduleAutoDim()
             }
         }
+        scope.launch {
+            AnnotationOverlayService.isRunning.collect { syncOverlayToolButtons() }
+        }
+        scope.launch {
+            FacecamOverlayService.isRunning.collect { syncOverlayToolButtons() }
+        }
+    }
+
+    private fun resetLastDrawnCache() {
+        lastDrawnState = null
+        lastDrawnMicMuted = null
+        lastDrawnTimer = null
+        lastDrawnStrip = null
+        lastDrawActive = null
+        lastFacecamActive = null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -134,33 +199,38 @@ class FloatingControlService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_TOGGLE_EXPAND) {
-            expanded = !expanded
-            updateVisibilityForState()
-        } else if (intent?.action == ACTION_RESET_POSITION) {
-            currentX = dp(12f)
-            currentY = dp(180f)
-            savePosition(currentX, currentY)
-            layoutParams?.let {
-                it.x = currentX
-                it.y = currentY
+        when (intent?.action) {
+            ACTION_TOGGLE_EXPAND -> {
+                expanded = !expanded
+                if (!expanded) moreExpanded = false
+                updateVisibilityForState()
             }
-            clampPositionToScreen()
+            ACTION_RESET_POSITION -> {
+                posPrefs.edit().clear().apply()
+                currentX = dp(10f)
+                currentY = dp(140f)
+                layoutParams?.let {
+                    it.x = currentX
+                    it.y = currentY
+                }
+                clampPositionToScreen()
+            }
         }
         return START_NOT_STICKY
     }
 
-    private fun isRecordingActive(state: RecordingState): Boolean =
-        state == RecordingState.RECORDING ||
-            state == RecordingState.PAUSED ||
-            state == RecordingState.INITIALIZING
-
     private fun scheduleAutoDim() {
         mainHandler.removeCallbacks(autoDimRunnable)
-        val targetAlpha = currentSettings.floatingOpacity.coerceIn(0.4f, 1.0f)
-        rootView?.animate()?.alpha(targetAlpha)?.setDuration(140L)?.start()
-        if (currentSettings.floatingAutoDim && isRecordingActive(latestTelemetry.state)) {
-            mainHandler.postDelayed(autoDimRunnable, 4000L)
+        val targetAlpha = currentSettings.floatingOpacity.coerceIn(0.45f, 1.0f)
+        val view = rootView ?: return
+        if (view.alpha != targetAlpha) {
+            view.animate().alpha(targetAlpha).setDuration(140L).start()
+        }
+        if (currentSettings.floatingAutoDim &&
+            !expanded &&
+            RecordingController.isActiveState(latestTelemetry.state)
+        ) {
+            mainHandler.postDelayed(autoDimRunnable, 3500L)
         }
     }
 
@@ -170,289 +240,286 @@ class FloatingControlService : Service() {
         val theme = FloatingThemeStyle.fromId(settings.floatingTheme)
         val layoutMode = FloatingLayoutMode.fromId(settings.floatingLayout)
         val isVertical = layoutMode == FloatingLayoutMode.VERTICAL
-        val isCompact = layoutMode == FloatingLayoutMode.COMPACT
-        val scale = settings.floatingSizeScale.coerceIn(0.8f, 1.35f)
+        val scale = settings.floatingSizeScale.coerceIn(0.8f, 1.25f)
 
-        val container = LinearLayout(this).apply {
+        val fgColor = theme.fgArgb.toInt()
+        val accentColor = theme.accentArgb.toInt()
+        val btnBgColor = theme.buttonBgArgb.toInt()
+
+        // Cache reusable drawables for this theme
+        bubbleDotBg = makeCircleBg(COLOR_CRIMSON, Color.TRANSPARENT)
+        stopBg = makeCircleBg(COLOR_CRIMSON, Color.TRANSPARENT)
+        savingBg = makeCircleBg(COLOR_AMBER, Color.TRANSPARENT)
+        activeAccentBg = makeCircleBg(accentColor, Color.TRANSPARENT)
+        idleBtnBg = makeCircleBg(btnBgColor, Color.TRANSPARENT)
+        pauseDrawable = FloatingIconDrawable(FloatingIconType.PAUSE, fgColor)
+        playDrawable = FloatingIconDrawable(FloatingIconType.PLAY, fgColor)
+        micDrawable = FloatingIconDrawable(FloatingIconType.MIC, fgColor)
+        micOffDrawable = FloatingIconDrawable(FloatingIconType.MIC_OFF, COLOR_AMBER)
+        stopDrawable = FloatingIconDrawable(FloatingIconType.STOP, Color.WHITE)
+        recordDrawable = FloatingIconDrawable(FloatingIconType.RECORD, Color.WHITE)
+        savingDrawable = FloatingIconDrawable(FloatingIconType.SAVING, Color.WHITE)
+        brushIdleDrawable = FloatingIconDrawable(FloatingIconType.BRUSH, fgColor)
+        brushActiveDrawable = FloatingIconDrawable(FloatingIconType.BRUSH, 0xFF08090B.toInt())
+        facecamIdleDrawable = FloatingIconDrawable(FloatingIconType.FACECAM, fgColor)
+        facecamActiveDrawable = FloatingIconDrawable(FloatingIconType.FACECAM, 0xFF08090B.toInt())
+
+        val root = LinearLayout(this).apply {
+            orientation = if (isVertical) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            alpha = settings.floatingOpacity.coerceIn(0.45f, 1.0f)
+        }
+
+        val mainShell = LinearLayout(this).apply {
             orientation = if (isVertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            alpha = settings.floatingOpacity.coerceIn(0.4f, 1.0f)
-            val padH = dp((if (isCompact) 7f else 9f) * scale)
-            val padV = dp((if (isCompact) 6f else 7f) * scale)
-            setPadding(padH, padV, padH, padV)
             background = GradientDrawable().apply {
                 setColor(theme.bgArgb.toInt())
-                cornerRadius = dp((if (isVertical) 24f else 28f) * scale).toFloat()
-                setStroke(dp(1.2f), theme.borderArgb.toInt())
+                cornerRadius = dp(24f * scale).toFloat()
+                setStroke(dp(1f), theme.borderArgb.toInt())
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                elevation = dp(10f).toFloat()
-            }
+            val p = dp(3f * scale)
+            setPadding(p, p, p, p)
         }
 
-        // Dedicated drag + status header (dragging here NEVER triggers button clicks)
-        val header = LinearLayout(this).apply {
-            orientation = if (isVertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            minimumWidth = dp(40f * scale)
-            minimumHeight = dp(38f * scale)
-            setPadding(dp(4f * scale), dp(2f * scale), dp(4f * scale), dp(2f * scale))
-            contentDescription = "Drag floating toolbar or tap to expand"
+        val bubbleSize = dp(40f * scale)
+        val bubble = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(bubbleSize, bubbleSize)
+            contentDescription = "Red T-Rex Recorder floating bubble. Tap to expand, double tap to pause or resume, drag to move."
         }
-
-        val grip = ImageView(this).apply {
-            val sz = dp((if (isCompact) 14f else 16f) * scale)
-            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                if (isVertical) bottomMargin = dp(4f * scale) else marginEnd = dp(4f * scale)
-            }
-            setImageDrawable(FloatingIconDrawable(FloatingIconType.GRIP, withAlpha(theme.fgArgb.toInt(), 0.55f)))
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-
         val dot = View(this).apply {
-            val sz = dp(10f * scale)
-            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                if (isVertical) bottomMargin = dp(3f * scale) else marginEnd = dp(6f * scale)
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_CRIMSON)
-            }
+            val d = dp(10f * scale)
+            layoutParams = FrameLayout.LayoutParams(d, d, Gravity.CENTER)
+            background = bubbleDotBg
         }
-        dotView = dot
+        bubbleDot = dot
 
-        val timer = TextView(this).apply {
-            text = "00:00"
-            setTextColor(theme.fgArgb.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, (if (isCompact) 11f else 12.5f) * scale)
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, if (isVertical) 0 else dp(4f * scale), 0)
-            visibility = if (settings.floatingShowTimer) View.VISIBLE else View.GONE
-        }
-        timerView = timer
-
-        val fps = TextView(this).apply {
-            text = "-- FPS"
-            setTextColor(theme.accentArgb.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f * scale)
+        val miniTimer = TextView(this).apply {
+            text = ""
+            setTextColor(fgColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f * scale)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(if (isVertical) 0 else dp(3f * scale), dp(1f * scale), if (isVertical) 0 else dp(4f * scale), 0)
-            visibility = if (settings.floatingShowFps) View.VISIBLE else View.GONE
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+            visibility = View.GONE
         }
-        fpsView = fps
+        bubbleMiniTimer = miniTimer
+        bubble.addView(dot)
+        bubble.addView(miniTimer)
 
-        header.addView(grip)
-        header.addView(dot)
-        header.addView(timer)
-        if (!isCompact) header.addView(fps)
-
-        // Action buttons group (hidden cleanly when collapsed)
-        val actions = LinearLayout(this).apply {
+        val pRow = LinearLayout(this).apply {
             orientation = if (isVertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = if (expanded) View.VISIBLE else View.GONE
         }
-        controlsContainer = actions
+        primaryRow = pRow
 
-        val btnSizeDp = (if (isCompact) 38f else 42f) * scale
-        val marginDp = (if (isCompact) 4f else 5f) * scale
+        val btnDp = 36f * scale
+        val gapDp = 4f * scale
 
-        val pause = makeActionButton(
-            iconType = FloatingIconType.PAUSE,
-            bgColor = theme.buttonBgArgb.toInt(),
-            fgColor = theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
+        val stop = makeIconBtn(
+            iconDrawable = stopDrawable!!,
+            bg = stopBg!!,
+            sizeDp = btnDp,
+            gapDp = gapDp,
+            vertical = isVertical,
+            contentDesc = "Stop recording",
+        ) { btn ->
+            btn.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            val st = latestTelemetry.state
+            when {
+                st == RecordingState.FINALIZING -> Unit
+                RecordingController.isActiveState(st) || RecordingController.isServiceActive() -> {
+                    btn.background = savingBg
+                    btn.setImageDrawable(savingDrawable)
+                    if (!RecordingController.dispatchStop(this)) stopSelf()
+                }
+                else -> openMainApp(startScreenSetup = true)
+            }
+        }
+        stopBtn = stop
+
+        val pause = makeIconBtn(
+            iconDrawable = pauseDrawable!!,
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = btnDp,
+            gapDp = gapDp,
             vertical = isVertical,
             contentDesc = "Pause or resume recording",
         ) {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            val state = latestTelemetry.state
-            if (isRecordingActive(state)) {
-                val act = if (state == RecordingState.PAUSED) {
-                    ScreenRecordService.ACTION_RESUME
-                } else {
-                    ScreenRecordService.ACTION_PAUSE
-                }
-                ScreenRecordService.dispatchAction(this, act)
+            val act = if (latestTelemetry.state == RecordingState.PAUSED) {
+                ScreenRecordService.ACTION_RESUME
             } else {
-                openMainApp()
+                ScreenRecordService.ACTION_PAUSE
+            }
+            if (RecordingController.isActiveState(latestTelemetry.state)) {
+                ScreenRecordService.dispatchAction(this, act)
             }
         }
         pauseBtn = pause
 
-        val mic = makeActionButton(
-            iconType = FloatingIconType.MIC,
-            bgColor = theme.buttonBgArgb.toInt(),
-            fgColor = theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
-            vertical = isVertical,
-            contentDesc = "Toggle microphone mute",
-        ) {
-            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            if (isRecordingActive(latestTelemetry.state)) {
-                ScreenRecordService.dispatchAction(this, ScreenRecordService.ACTION_TOGGLE_MIC)
-            }
-        }
-        micBtn = mic
-
-        val shot = makeActionButton(
-            iconType = FloatingIconType.CAMERA,
-            bgColor = theme.buttonBgArgb.toInt(),
-            fgColor = theme.accentArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
+        val shot = makeIconBtn(
+            iconDrawable = FloatingIconDrawable(FloatingIconType.CAMERA, accentColor),
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = btnDp,
+            gapDp = gapDp,
             vertical = isVertical,
             contentDesc = "Take screenshot",
         ) {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            if (isRecordingActive(latestTelemetry.state)) {
+            if (RecordingController.isActiveState(latestTelemetry.state)) {
                 RecordingController.dispatchScreenshot(this)
             }
         }
         shotBtn = shot
 
-        val draw = makeActionButton(
-            iconType = FloatingIconType.BRUSH,
-            bgColor = if (AnnotationOverlayService.isRunning.value) theme.accentArgb.toInt() else theme.buttonBgArgb.toInt(),
-            fgColor = if (AnnotationOverlayService.isRunning.value) 0xFF0A0E12.toInt() else theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
+        val draw = makeIconBtn(
+            iconDrawable = brushIdleDrawable!!,
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = btnDp,
+            gapDp = gapDp,
             vertical = isVertical,
-            contentDesc = "Toggle live screen drawing tools",
+            contentDesc = "Toggle drawing tools",
         ) { btn ->
             btn.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            val active = AnnotationOverlayService.toggle(this)
-            btn.background = makeCircleBg(
-                if (active) theme.accentArgb.toInt() else theme.buttonBgArgb.toInt(),
-                Color.TRANSPARENT,
-            )
-            btn.setImageDrawable(
-                FloatingIconDrawable(
-                    FloatingIconType.BRUSH,
-                    if (active) 0xFF0A0E12.toInt() else theme.fgArgb.toInt(),
-                ),
-            )
+            val started = AnnotationOverlayService.toggle(this)
+            if (started) {
+                // Auto-collapse bubble panel so the live drawing canvas & toolbar are unobstructed
+                expanded = false
+                moreExpanded = false
+                updateVisibilityForState()
+                rootView?.post { clampPositionToScreen() }
+            }
+            syncOverlayToolButtons()
         }
         drawBtn = draw
 
-        val facecam = makeActionButton(
-            iconType = FloatingIconType.FACECAM,
-            bgColor = if (FacecamOverlayService.isRunning.value) theme.accentArgb.toInt() else theme.buttonBgArgb.toInt(),
-            fgColor = if (FacecamOverlayService.isRunning.value) 0xFF0A0E12.toInt() else theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
+        val mic = makeIconBtn(
+            iconDrawable = micDrawable!!,
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = btnDp,
+            gapDp = gapDp,
             vertical = isVertical,
-            contentDesc = "Toggle floating facecam",
+            contentDesc = "Mute or unmute microphone",
+        ) {
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            if (RecordingController.isActiveState(latestTelemetry.state)) {
+                RecordingController.dispatchToggleMic(this)
+            }
+        }
+        micBtn = mic
+
+        val more = makeIconBtn(
+            iconDrawable = FloatingIconDrawable(FloatingIconType.MORE, fgColor),
+            bg = makeCircleBg(withAlpha(fgColor, 0.12f), Color.TRANSPARENT),
+            sizeDp = btnDp,
+            gapDp = gapDp,
+            vertical = isVertical,
+            contentDesc = "More overlay controls",
+        ) {
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            moreExpanded = !moreExpanded
+            updateVisibilityForState()
+            rootView?.post { clampPositionToScreen() }
+        }
+        moreBtn = more
+
+        pRow.addView(stop)
+        pRow.addView(pause)
+        pRow.addView(shot)
+        pRow.addView(draw)
+        pRow.addView(mic)
+        pRow.addView(more)
+
+        mainShell.addView(bubble)
+        mainShell.addView(pRow)
+
+        val mRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = if (expanded && moreExpanded) View.VISIBLE else View.GONE
+            setPadding(dp(6f * scale), dp(4f * scale), dp(6f * scale), dp(5f * scale))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                if (isVertical) marginStart = dp(5f) else topMargin = dp(4f)
+            }
+            background = GradientDrawable().apply {
+                setColor(theme.bgArgb.toInt())
+                cornerRadius = dp(18f * scale).toFloat()
+                setStroke(dp(1f), theme.borderArgb.toInt())
+            }
+        }
+        moreRow = mRow
+
+        val strip = TextView(this).apply {
+            text = "Ready"
+            setTextColor(fgColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f * scale)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(4f), 0, dp(4f), dp(4f))
+        }
+        statusStrip = strip
+
+        val secondaryBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        val facecam = makeIconBtn(
+            iconDrawable = facecamIdleDrawable!!,
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = 34f * scale,
+            gapDp = 4f * scale,
+            vertical = false,
+            contentDesc = "Toggle facecam overlay",
         ) { btn ->
             btn.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            val active = FacecamOverlayService.toggle(this)
-            btn.background = makeCircleBg(
-                if (active) theme.accentArgb.toInt() else theme.buttonBgArgb.toInt(),
-                Color.TRANSPARENT,
-            )
-            btn.setImageDrawable(
-                FloatingIconDrawable(
-                    FloatingIconType.FACECAM,
-                    if (active) 0xFF0A0E12.toInt() else theme.fgArgb.toInt(),
-                ),
-            )
+            FacecamOverlayService.toggle(this)
+            syncOverlayToolButtons()
         }
         facecamBtn = facecam
 
-        val openApp = makeActionButton(
-            iconType = FloatingIconType.OPEN_APP,
-            bgColor = theme.buttonBgArgb.toInt(),
-            fgColor = theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp,
-            marginDp = marginDp,
-            vertical = isVertical,
-            contentDesc = "Open Capture Studio",
+        val openApp = makeIconBtn(
+            iconDrawable = FloatingIconDrawable(FloatingIconType.OPEN_APP, fgColor),
+            bg = makeCircleBg(btnBgColor, Color.TRANSPARENT),
+            sizeDp = 34f * scale,
+            gapDp = 4f * scale,
+            vertical = false,
+            contentDesc = "Open Red T-Rex Recorder",
         ) {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             openMainApp()
         }
         openAppBtn = openApp
 
-        // Primary RED STOP button — large 46dp*scale target, white border ring, direct in-process dispatch
-        val stop = makeActionButton(
-            iconType = FloatingIconType.STOP,
-            bgColor = COLOR_CRIMSON,
-            fgColor = Color.WHITE,
-            sizeDp = btnSizeDp + 4f * scale,
-            marginDp = marginDp,
-            vertical = isVertical,
-            strokeColor = withAlpha(Color.WHITE, 0.35f),
-            contentDesc = "Stop recording",
-        ) { btn ->
-            btn.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            val state = latestTelemetry.state
-            when {
-                state == RecordingState.FINALIZING -> Unit
-                isRecordingActive(state) || RecordingController.isServiceActive() -> {
-                    btn.background = makeCircleBg(COLOR_AMBER, withAlpha(Color.WHITE, 0.35f))
-                    btn.setImageDrawable(FloatingIconDrawable(FloatingIconType.SAVING, Color.WHITE))
-                    val dispatched = RecordingController.dispatchStop(this)
-                    if (!dispatched) {
-                        stopSelf()
-                    }
-                }
-                else -> {
-                    openMainApp(startScreenSetup = true)
-                }
-            }
-        }
-        stopBtn = stop
-
-        val close = makeActionButton(
-            iconType = FloatingIconType.CLOSE,
-            bgColor = withAlpha(theme.fgArgb.toInt(), 0.14f),
-            fgColor = theme.fgArgb.toInt(),
-            sizeDp = btnSizeDp - 4f * scale,
-            marginDp = marginDp,
-            vertical = isVertical,
-            contentDesc = "Hide floating overlay",
+        val close = makeIconBtn(
+            iconDrawable = FloatingIconDrawable(FloatingIconType.CLOSE, COLOR_CRIMSON),
+            bg = makeCircleBg(withAlpha(COLOR_CRIMSON, 0.2f), Color.TRANSPARENT),
+            sizeDp = 34f * scale,
+            gapDp = 4f * scale,
+            vertical = false,
+            contentDesc = "Hide floating bubble without stopping recording",
         ) {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             stopSelf()
         }
         closeBtn = close
 
-        val collapse = makeActionButton(
-            iconType = if (expanded) FloatingIconType.CHEVRON_LEFT else FloatingIconType.CHEVRON_RIGHT,
-            bgColor = withAlpha(theme.fgArgb.toInt(), 0.10f),
-            fgColor = theme.fgArgb.toInt(),
-            sizeDp = (btnSizeDp - 8f * scale).coerceAtLeast(30f),
-            marginDp = marginDp,
-            vertical = isVertical,
-            contentDesc = "Expand or collapse controls",
-        ) {
-            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-            scheduleAutoDim()
-            expanded = !expanded
-            updateVisibilityForState()
-        }
-        collapseBtn = collapse
+        secondaryBtns.addView(facecam)
+        secondaryBtns.addView(openApp)
+        secondaryBtns.addView(close)
+        mRow.addView(strip)
+        mRow.addView(secondaryBtns)
 
-        actions.addView(pause)
-        actions.addView(mic)
-        actions.addView(shot)
-        actions.addView(draw)
-        actions.addView(facecam)
-        actions.addView(openApp)
-        actions.addView(stop)
-        actions.addView(close)
-
-        container.addView(header)
-        container.addView(actions)
-        container.addView(collapse)
+        root.addView(mainShell)
+        root.addView(mRow)
 
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -461,7 +528,7 @@ class FloatingControlService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        val params = layoutParams ?: WindowManager.LayoutParams(
+        val lp = layoutParams ?: WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
@@ -471,21 +538,19 @@ class FloatingControlService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = if (currentX >= 0) currentX else dp(12f)
-            y = if (currentY >= 0) currentY else dp(180f)
+            x = if (currentX >= 0) currentX else dp(10f)
+            y = if (currentY >= 0) currentY else dp(140f)
         }
-        layoutParams = params
+        layoutParams = lp
 
-        attachDragListener(header, container, params, wm)
+        attachBubbleGestures(bubble, root, lp, wm)
 
-        // Replace existing view seamlessly if rebuilding after a live Settings change
         rootView?.let { old -> runCatching { wm.removeView(old) } }
-        rootView = container
+        rootView = root
         val added = runCatching {
-            wm.addView(container, params)
+            wm.addView(root, lp)
             true
         }.getOrDefault(false)
-
         if (!added) {
             rootView = null
             stopSelf()
@@ -493,14 +558,15 @@ class FloatingControlService : Service() {
         }
 
         updateVisibilityForState()
-        clampPositionToScreen()
+        syncOverlayToolButtons()
+        root.post { clampPositionToScreen() }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragListener(
+    private fun attachBubbleGestures(
         handle: View,
         container: View,
-        params: WindowManager.LayoutParams,
+        lp: WindowManager.LayoutParams,
         wm: WindowManager,
     ) {
         var initX = 0
@@ -514,8 +580,8 @@ class FloatingControlService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     snapAnimator?.cancel()
                     scheduleAutoDim()
-                    initX = params.x
-                    initY = params.y
+                    initX = lp.x
+                    initY = lp.y
                     touchX = event.rawX
                     touchY = event.rawY
                     moved = false
@@ -524,27 +590,49 @@ class FloatingControlService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchX).toInt()
                     val dy = (event.rawY - touchY).toInt()
-                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
-                        moved = true
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) moved = true
+                    if (moved) {
+                        val safe = clampCoords(initX + dx, initY + dy, container)
+                        if (safe.x != lp.x || safe.y != lp.y) {
+                            lp.x = safe.x
+                            lp.y = safe.y
+                            currentX = lp.x
+                            currentY = lp.y
+                            runCatching { wm.updateViewLayout(container, lp) }
+                        }
                     }
-                    params.x = initX + dx
-                    params.y = initY + dy
-                    currentX = params.x
-                    currentY = params.y
-                    runCatching { wm.updateViewLayout(container, params) }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (!moved && event.actionMasked == MotionEvent.ACTION_UP) {
-                        handle.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        expanded = !expanded
-                        updateVisibilityForState()
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapMs < 260L && RecordingController.isActiveState(latestTelemetry.state)) {
+                            lastTapMs = 0L
+                            handle.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            val act = if (latestTelemetry.state == RecordingState.PAUSED) {
+                                ScreenRecordService.ACTION_RESUME
+                            } else {
+                                ScreenRecordService.ACTION_PAUSE
+                            }
+                            ScreenRecordService.dispatchAction(this, act)
+                        } else {
+                            lastTapMs = now
+                            handle.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            expanded = !expanded
+                            if (!expanded) moreExpanded = false
+                            updateVisibilityForState()
+                            container.post { clampPositionToScreen() }
+                        }
                     } else if (currentSettings.floatingSnapToEdge) {
                         snapToNearestEdge()
                     } else {
-                        clampPositionToScreen()
-                        savePosition(params.x, params.y)
+                        savePosition(lp.x, lp.y)
                     }
+                    scheduleAutoDim()
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (currentSettings.floatingSnapToEdge) snapToNearestEdge()
                     scheduleAutoDim()
                     true
                 }
@@ -553,212 +641,249 @@ class FloatingControlService : Service() {
         }
     }
 
-    private fun savePosition(x: Int, y: Int) {
-        posPrefs.edit().putInt(KEY_POS_X, x).putInt(KEY_POS_Y, y).apply()
+    private fun readSafeBounds(): Triple<Int, Int, FloatingBoundsCalculator.Insets> {
+        val wm = windowManager ?: return Triple(1080, 1920, FloatingBoundsCalculator.Insets())
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = wm.currentWindowMetrics
+            val wi = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            Triple(
+                metrics.bounds.width(),
+                metrics.bounds.height(),
+                FloatingBoundsCalculator.Insets(wi.left, wi.top, wi.right, wi.bottom),
+            )
+        } else {
+            val dm = resources.displayMetrics
+            Triple(
+                dm.widthPixels,
+                dm.heightPixels,
+                FloatingBoundsCalculator.Insets(0, dp(28f), 0, dp(42f)),
+            )
+        }
     }
 
-    private fun snapToNearestEdge() {
-        val container = rootView ?: return
-        val params = layoutParams ?: return
-        val wm = windowManager ?: return
-        val dm = resources.displayMetrics
-        val margin = dp(8f)
-        val viewW = container.width.coerceAtLeast(dp(64f))
-        val maxX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
-        val targetX = if (params.x + viewW / 2 < dm.widthPixels / 2) margin else maxX
-        val maxY = (dm.heightPixels - container.height.coerceAtLeast(dp(48f)) - dp(48f)).coerceAtLeast(dp(36f))
-        params.y = params.y.coerceIn(dp(36f), maxY)
-        currentY = params.y
-
-        snapAnimator?.cancel()
-        snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
-            duration = 190L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                params.x = anim.animatedValue as Int
-                currentX = params.x
-                runCatching { wm.updateViewLayout(container, params) }
-            }
-            start()
-        }
-        savePosition(targetX, currentY)
+    private fun clampCoords(x: Int, y: Int, container: View): FloatingBoundsCalculator.Position {
+        val (sw, sh, insets) = readSafeBounds()
+        val vw = container.width.coerceAtLeast(dp(44f))
+        val vh = container.height.coerceAtLeast(dp(44f))
+        return FloatingBoundsCalculator.clamp(x, y, vw, vh, sw, sh, insets, dp(6f))
     }
 
     private fun clampPositionToScreen() {
         val container = rootView ?: return
-        val params = layoutParams ?: return
+        val lp = layoutParams ?: return
+        val pos = clampCoords(lp.x, lp.y, container)
+        if (pos.x != lp.x || pos.y != lp.y) {
+            lp.x = pos.x
+            lp.y = pos.y
+            currentX = lp.x
+            currentY = lp.y
+            runCatching { windowManager?.updateViewLayout(container, lp) }
+        }
+    }
+
+    private fun snapToNearestEdge() {
+        val container = rootView ?: return
+        val lp = layoutParams ?: return
         val wm = windowManager ?: return
-        val dm = resources.displayMetrics
-        val maxX = (dm.widthPixels - container.width.coerceAtLeast(dp(64f)) - dp(6f)).coerceAtLeast(dp(6f))
-        val maxY = (dm.heightPixels - container.height.coerceAtLeast(dp(48f)) - dp(48f)).coerceAtLeast(dp(36f))
-        params.x = params.x.coerceIn(dp(6f), maxX)
-        params.y = params.y.coerceIn(dp(36f), maxY)
-        currentX = params.x
-        currentY = params.y
-        runCatching { wm.updateViewLayout(container, params) }
+        val (sw, sh, insets) = readSafeBounds()
+        val vw = container.width.coerceAtLeast(dp(44f))
+        val vh = container.height.coerceAtLeast(dp(44f))
+        val targetX = FloatingBoundsCalculator.snapTargetX(lp.x, vw, sw, insets, dp(6f))
+        val clampedY = FloatingBoundsCalculator.clamp(targetX, lp.y, vw, vh, sw, sh, insets, dp(6f)).y
+        lp.y = clampedY
+        currentY = clampedY
+
+        snapAnimator?.cancel()
+        snapAnimator = ValueAnimator.ofInt(lp.x, targetX).apply {
+            duration = 160L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val nx = anim.animatedValue as Int
+                if (nx != lp.x) {
+                    lp.x = nx
+                    currentX = nx
+                    runCatching { wm.updateViewLayout(container, lp) }
+                }
+            }
+            start()
+        }
+        savePosition(targetX, clampedY)
+    }
+
+    private fun savePosition(x: Int, y: Int) {
+        posPrefs.edit().putInt(KEY_POS_X, x).putInt(KEY_POS_Y, y).apply()
+    }
+
+    private fun syncOverlayToolButtons() {
+        val drawActive = AnnotationOverlayService.isRunning.value
+        if (drawActive != lastDrawActive) {
+            lastDrawActive = drawActive
+            drawBtn?.let { btn ->
+                btn.background = if (drawActive) activeAccentBg else idleBtnBg
+                btn.setImageDrawable(if (drawActive) brushActiveDrawable else brushIdleDrawable)
+            }
+        }
+        val facecamActive = FacecamOverlayService.isRunning.value
+        if (facecamActive != lastFacecamActive) {
+            lastFacecamActive = facecamActive
+            facecamBtn?.let { btn ->
+                btn.background = if (facecamActive) activeAccentBg else idleBtnBg
+                btn.setImageDrawable(if (facecamActive) facecamActiveDrawable else facecamIdleDrawable)
+            }
+        }
     }
 
     private fun updateVisibilityForState() {
         val s = currentSettings
-        val recording = isRecordingActive(latestTelemetry.state)
-        controlsContainer?.visibility = if (expanded) View.VISIBLE else View.GONE
-        timerView?.visibility = if (s.floatingShowTimer) View.VISIBLE else View.GONE
-        fpsView?.visibility = if (s.floatingShowFps && s.floatingLayout != FloatingLayoutMode.COMPACT.id) View.VISIBLE else View.GONE
+        val recording = RecordingController.isActiveState(latestTelemetry.state)
+        primaryRow?.visibility = if (expanded) View.VISIBLE else View.GONE
+        moreRow?.visibility = if (expanded && moreExpanded) View.VISIBLE else View.GONE
+
+        stopBtn?.visibility = View.VISIBLE
         pauseBtn?.visibility = if (s.floatingShowPause && recording) View.VISIBLE else View.GONE
-        micBtn?.visibility = if (s.floatingShowMicToggle && recording) View.VISIBLE else View.GONE
         shotBtn?.visibility = if (s.floatingShowScreenshot && recording) View.VISIBLE else View.GONE
+        drawBtn?.visibility = View.VISIBLE
+        micBtn?.visibility = if (s.floatingShowMicToggle && recording) View.VISIBLE else View.GONE
+        moreBtn?.visibility = View.VISIBLE
+        facecamBtn?.visibility = if (s.facecamEnabled) View.VISIBLE else View.GONE
         openAppBtn?.visibility = if (s.floatingShowOpenApp) View.VISIBLE else View.GONE
         closeBtn?.visibility = if (s.floatingShowClose) View.VISIBLE else View.GONE
-        stopBtn?.visibility = View.VISIBLE
 
-        val theme = FloatingThemeStyle.fromId(s.floatingTheme)
-        collapseBtn?.setImageDrawable(
-            FloatingIconDrawable(
-                if (expanded) FloatingIconType.CHEVRON_LEFT else FloatingIconType.CHEVRON_RIGHT,
-                theme.fgArgb.toInt(),
-            ),
-        )
+        val showMiniTimer = !expanded && recording && s.floatingShowTimer
+        bubbleMiniTimer?.visibility = if (showMiniTimer) View.VISIBLE else View.GONE
+        bubbleDot?.visibility = if (showMiniTimer) View.GONE else View.VISIBLE
     }
 
     private fun updateTelemetryUi(t: LiveTelemetry) {
-        val theme = FloatingThemeStyle.fromId(currentSettings.floatingTheme)
-        val recording = isRecordingActive(t.state)
+        val recording = RecordingController.isActiveState(t.state)
         val finalizing = t.state == RecordingState.FINALIZING
 
-        timerView?.text = when {
-            finalizing -> "SAVE"
-            t.countdownRemainingSec > 0 -> "00:0${t.countdownRemainingSec}"
-            recording -> StudioFormatters.formatDuration(t.elapsedMs)
-            else -> "READY"
+        val timerText = if (t.countdownRemainingSec > 0) {
+            "${t.countdownRemainingSec}s"
+        } else {
+            StudioFormatters.formatDuration(t.elapsedMs)
+        }
+        if (timerText != lastDrawnTimer) {
+            lastDrawnTimer = timerText
+            bubbleMiniTimer?.text = timerText
         }
 
-        fpsView?.text = when {
-            recording -> {
-                val lowStorage = t.availableStorageBytes in 1L..(currentSettings.minFreeSpaceMb.toLong() * 1_048_576L * 2)
-                val mb = StudioFormatters.formatBytes(t.totalBytesWritten)
-                val base = "${t.observedCaptureFps.toInt().coerceAtLeast(0)}/${t.configuredFps}p • $mb"
-                if (lowStorage) "⚠ $base" else base
+        if (expanded && moreExpanded) {
+            val stripText = when {
+                finalizing -> "Saving MP4…"
+                t.state == RecordingState.ERROR -> "Error — tap app"
+                recording -> {
+                    val low = t.availableStorageBytes in 1L..(currentSettings.minFreeSpaceMb.toLong() * 1_048_576L * 2)
+                    val base = "${timerText} • ${t.observedCaptureFps.toInt()}/${t.configuredFps}fps • ${StudioFormatters.formatBytes(t.totalBytesWritten)}"
+                    if (low) "⚠ $base" else base
+                }
+                else -> "Ready • ${currentSettings.height}p${currentSettings.fps}"
             }
-            else -> "${currentSettings.height}p${currentSettings.fps}"
+            if (stripText != lastDrawnStrip) {
+                lastDrawnStrip = stripText
+                statusStrip?.text = stripText
+            }
         }
 
-        dotView?.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(
+        if (t.state != lastDrawnState) {
+            lastDrawnState = t.state
+            val theme = FloatingThemeStyle.fromId(currentSettings.floatingTheme)
+            bubbleDotBg?.setColor(
                 when (t.state) {
                     RecordingState.RECORDING -> COLOR_CRIMSON
                     RecordingState.PAUSED -> COLOR_AMBER
                     RecordingState.FINALIZING -> COLOR_TEAL
+                    RecordingState.ERROR -> COLOR_CRIMSON
                     else -> theme.accentArgb.toInt()
                 },
             )
-        }
-
-        pauseBtn?.setImageDrawable(
-            FloatingIconDrawable(
-                if (t.state == RecordingState.PAUSED) FloatingIconType.PLAY else FloatingIconType.PAUSE,
-                theme.fgArgb.toInt(),
-            ),
-        )
-
-        micBtn?.setImageDrawable(
-            FloatingIconDrawable(
-                if (t.micMuted) FloatingIconType.MIC_OFF else FloatingIconType.MIC,
-                if (t.micMuted) COLOR_AMBER else theme.fgArgb.toInt(),
-            ),
-        )
-
-        // Update primary RED button for Recording vs Finalizing vs Quick-Launch
-        stopBtn?.let { btn ->
-            when {
-                finalizing -> {
-                    btn.background = makeCircleBg(COLOR_AMBER, withAlpha(Color.WHITE, 0.35f))
-                    btn.setImageDrawable(FloatingIconDrawable(FloatingIconType.SAVING, Color.WHITE))
-                    btn.contentDescription = "Finalizing recording"
-                }
-                recording -> {
-                    btn.background = makeCircleBg(COLOR_CRIMSON, withAlpha(Color.WHITE, 0.35f))
-                    btn.setImageDrawable(FloatingIconDrawable(FloatingIconType.STOP, Color.WHITE))
-                    btn.contentDescription = "Stop recording"
-                }
-                else -> {
-                    btn.background = makeCircleBg(COLOR_CRIMSON, withAlpha(Color.WHITE, 0.35f))
-                    btn.setImageDrawable(FloatingIconDrawable(FloatingIconType.RECORD, Color.WHITE))
-                    btn.contentDescription = "Start screen recording in Capture Studio"
+            pauseBtn?.setImageDrawable(
+                if (t.state == RecordingState.PAUSED) playDrawable else pauseDrawable,
+            )
+            stopBtn?.let { btn ->
+                when {
+                    finalizing -> {
+                        btn.background = savingBg
+                        btn.setImageDrawable(savingDrawable)
+                        btn.contentDescription = "Finalizing MP4"
+                    }
+                    recording -> {
+                        btn.background = stopBg
+                        btn.setImageDrawable(stopDrawable)
+                        btn.contentDescription = "Stop recording"
+                    }
+                    else -> {
+                        btn.background = stopBg
+                        btn.setImageDrawable(recordDrawable)
+                        btn.contentDescription = "Start screen recording"
+                    }
                 }
             }
+            updateVisibilityForState()
         }
 
-        updateVisibilityForState()
+        if (t.micMuted != lastDrawnMicMuted) {
+            lastDrawnMicMuted = t.micMuted
+            micBtn?.setImageDrawable(if (t.micMuted) micOffDrawable else micDrawable)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun makeActionButton(
-        iconType: FloatingIconType,
-        bgColor: Int,
-        fgColor: Int,
+    private fun makeIconBtn(
+        iconDrawable: FloatingIconDrawable,
+        bg: GradientDrawable,
         sizeDp: Float,
-        marginDp: Float,
+        gapDp: Float,
         vertical: Boolean,
-        strokeColor: Int = Color.TRANSPARENT,
         contentDesc: String,
         onClick: (ImageView) -> Unit,
     ): ImageView {
-        val sizePx = dp(sizeDp)
-        val iconPad = (sizePx * 0.20f).toInt()
+        val px = dp(sizeDp)
+        val pad = (px * 0.22f).toInt()
         return ImageView(this).apply {
-            setImageDrawable(FloatingIconDrawable(iconType, fgColor))
+            setImageDrawable(iconDrawable)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(iconPad, iconPad, iconPad, iconPad)
+            setPadding(pad, pad, pad, pad)
             contentDescription = contentDesc
             isClickable = true
             isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
-                if (vertical) {
-                    topMargin = dp(marginDp)
-                } else {
-                    marginStart = dp(marginDp)
-                }
+            layoutParams = LinearLayout.LayoutParams(px, px).apply {
+                if (vertical) topMargin = dp(gapDp) else marginStart = dp(gapDp)
             }
-            background = makeCircleBg(bgColor, strokeColor)
-            setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(70L).start()
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
-                    }
+            background = bg
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(60L).start()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(80L).start()
                 }
-                false // allow OnClickListener to fire normally
+                false
             }
             setOnClickListener { onClick(this) }
         }
     }
 
-    private fun makeCircleBg(fillColor: Int, strokeColor: Int): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(fillColor)
-            if (strokeColor != Color.TRANSPARENT) {
-                setStroke(dp(1.4f), strokeColor)
-            }
-        }
+    private fun makeCircleBg(fill: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fill)
+        if (stroke != Color.TRANSPARENT) setStroke(dp(1f), stroke)
+    }
 
     private fun openMainApp(startScreenSetup: Boolean = false) {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (startScreenSetup) {
-                putExtra(EXTRA_OPEN_SCREEN_SETUP, true)
-            }
+            if (startScreenSetup) putExtra(EXTRA_OPEN_SCREEN_SETUP, true)
         }
         runCatching { startActivity(intent) }
     }
 
-    private fun withAlpha(color: Int, factor: Float): Int {
-        val a = (Color.alpha(color) * factor.coerceIn(0f, 1f)).toInt()
-        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
-    }
+    private fun withAlpha(color: Int, factor: Float): Int = Color.argb(
+        (Color.alpha(color) * factor.coerceIn(0f, 1f)).toInt(),
+        Color.red(color),
+        Color.green(color),
+        Color.blue(color),
+    )
 
     private fun dp(value: Number): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP,
@@ -790,9 +915,9 @@ class FloatingControlService : Service() {
         private const val KEY_POS_X = "pos_x"
         private const val KEY_POS_Y = "pos_y"
 
-        private const val COLOR_CRIMSON = 0xFFFF3B47.toInt()
-        private const val COLOR_AMBER = 0xFFF5A623.toInt()
-        private const val COLOR_TEAL = 0xFF2EE6D6.toInt()
+        private const val COLOR_CRIMSON = 0xFFFF3240.toInt()
+        private const val COLOR_AMBER = 0xFFEAB308.toInt()
+        private const val COLOR_TEAL = 0xFF6FE0D3.toInt()
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -815,9 +940,7 @@ class FloatingControlService : Service() {
         }
 
         fun stop(context: Context) {
-            runCatching {
-                context.stopService(Intent(context, FloatingControlService::class.java))
-            }
+            runCatching { context.stopService(Intent(context, FloatingControlService::class.java)) }
         }
     }
 }

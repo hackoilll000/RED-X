@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Rex Recorder"
+rootProject.name = "Red T-Rex Recorder"
 
 include(":app")

@@ -1,5 +1,5 @@
 {
-  "name": "Rex Recorder",
+  "name": "Red T-Rex Recorder",
   "description": "Minimalist offline-first Android screen recorder, live annotation engine, CameraX video studio, floating controls, crash recovery vault, Media3 player and editor. By Ayush Mondal.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

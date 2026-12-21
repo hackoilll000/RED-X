@@ -105,7 +105,7 @@ fun OnboardingScreen(
                 StatusPill(text = "ZERO WATERMARK • OFFLINE FIRST", tint = FocusTeal)
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Rex Recorder",
+                    text = "Red T-Rex Recorder",
                     style = MaterialTheme.typography.displayLarge,
                     color = MaterialTheme.colorScheme.onBackground,
                 )

@@ -61,7 +61,7 @@ class DiagnosticsLogger(
         val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
 
         val sb = StringBuilder()
-        sb.appendLine("Rex Recorder Diagnostic Report")
+        sb.appendLine("Red T-Rex Recorder Diagnostic Report")
         sb.appendLine("Generated: ${df.format(Date())}")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
         sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
