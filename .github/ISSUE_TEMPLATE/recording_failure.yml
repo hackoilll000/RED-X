@@ -1,0 +1,35 @@
+name: Recording Failure
+description: Report a crash, failed save, corrupt MP4, or recovery issue
+labels: ["recording", "bug"]
+body:
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version & OEM Skin (MIUI/OneUI/ColorOS/etc.)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device Model
+    validations:
+      required: true
+  - type: input
+    id: error_code
+    attributes:
+      label: Error Code (e.g., ENC-INIT-001, PROJ-REVOKED-001)
+  - type: dropdown
+    id: recovery
+    attributes:
+      label: Did Recovery Centre detect usable segments?
+      options: ["Yes", "No", "Not checked"]
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostic Report

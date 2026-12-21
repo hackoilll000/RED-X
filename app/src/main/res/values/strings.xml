@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Rex Recorder</string>
+    <string name="notif_channel_recording_name">Active Recording</string>
+    <string name="notif_channel_recording_desc">Persistent controls and health status while screen recording is active.</string>
+    <string name="notif_channel_recovery_name">Recovery Alerts</string>
+    <string name="notif_channel_recovery_desc">Alerts about interrupted sessions and recoverable recording segments.</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_screenshot">Screenshot</string>
+</resources>

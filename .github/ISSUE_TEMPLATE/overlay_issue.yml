@@ -1,0 +1,34 @@
+name: Floating Overlay / Annotation Issue
+description: Report dragging, unresponsive button, drawing, or facecam overlay issues
+labels: ["overlay", "bug"]
+body:
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version & Device Model
+    validations:
+      required: true
+  - type: dropdown
+    id: overlay_type
+    attributes:
+      label: Affected Overlay
+      options: ["Floating Control Toolbar", "Live Annotation Canvas", "Facecam Overlay", "Quick Settings Tile"]
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Was recording active?
+      options: ["Yes (Entire Screen)", "Yes (Single App)", "No (Idle)"]
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs Actual Behaviour
+    validations:
+      required: true

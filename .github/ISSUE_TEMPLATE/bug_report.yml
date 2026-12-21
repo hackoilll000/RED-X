@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a reproducible bug in Capture Studio
+labels: ["bug"]
+body:
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version / API Level
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device Manufacturer and Model
+    validations:
+      required: true
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version
+      placeholder: "1.0"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behaviour
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behaviour
+    validations:
+      required: true
+  - type: dropdown
+    id: recording_active
+    attributes:
+      label: Was recording active?
+      options: ["Yes", "No", "Unknown"]
+  - type: input
+    id: error_code
+    attributes:
+      label: Error Code (if shown)
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostic Report (never attach personal videos)

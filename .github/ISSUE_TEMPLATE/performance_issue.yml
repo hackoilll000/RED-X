@@ -1,0 +1,30 @@
+name: Performance Issue
+description: Report dropped frames, lag, overheating, or high memory usage
+labels: ["performance"]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Device Manufacturer, Model & RAM
+    validations:
+      required: true
+  - type: input
+    id: android_version
+    attributes:
+      label: Android Version
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Resolution / FPS / Bitrate / Codec
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Observed Lag, FPS Drop, or Thermal Issue
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostic Report
